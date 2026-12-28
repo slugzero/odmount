@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Export Go cache paths
+        run: |
+          echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$(go env GOMODCACHE)" >> "$GITHUB_ENV"
+
+      - name: Run lint and unit tests
+        run: make lint && make test-unit
+
+      - name: Run race detector tests
+        run: make test-race
+
+      - name: Install fuse3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3
+          ls -la /dev/fuse
+          fusermount3 --version
+
+      - name: Run integration tests without skipping FUSE
+        shell: bash
+        run: |
+          set -o pipefail
+          make test-integration | tee integration.log
+          if grep -q -- "--- SKIP:" integration.log; then
+            echo "Error: one or more integration tests were skipped on release CI" >&2
+            exit 1
+          fi
+
+      - name: Build release archives and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          mkdir -p dist
+
+          for ARCH in amd64 arm64; do
+            STAGE="dist/odmount-${TAG}-linux-${ARCH}"
+            mkdir -p "$STAGE"
+            for PKG in odmntd odmnt odmnt-webopen; do
+              GOOS=linux GOARCH="$ARCH" CGO_ENABLED=0 \
+                go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+                -o "${STAGE}/${PKG}" "./cmd/${PKG}"
+              file "${STAGE}/${PKG}"
+              file "${STAGE}/${PKG}" | grep -q "statically linked"
+            done
+            cp packaging/systemd/odmntd.service "$STAGE/"
+            cp packaging/desktop/odmnt-webopen.desktop "$STAGE/"
+            cp internal/webui/static/icon.png "$STAGE/"
+            cp README.md "$STAGE/"
+            cp docs/odignore.example "$STAGE/"
+            tar -C dist -czf "dist/odmount-${TAG}-linux-${ARCH}.tar.gz" "odmount-${TAG}-linux-${ARCH}"
+            rm -rf "$STAGE"
+          done
+
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS \
+            --title "ODmount $TAG" \
+            --generate-notes

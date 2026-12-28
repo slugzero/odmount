@@ -1,0 +1,31 @@
+# Reference checkouts & local Go module/build cache (never committed)
+/.ref/
+/.gocache/
+
+# Build artifacts & binaries
+/bin/
+/dist/
+/odmnt
+/odmntd
+
+# Go test & coverage outputs
+*.test
+*.out
+coverage.html
+
+# Runtime state, sockets, and local test caches
+*.sock
+*.db
+*.db-shm
+*.db-wal
+/.tmp/
+
+# Editor & OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Python bytecode
+__pycache__/
+*.pyc

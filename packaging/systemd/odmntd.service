@@ -1,0 +1,17 @@
+[Unit]
+Description=ODmount OneDrive FUSE Filesystem Daemon
+Documentation=https://github.com/SlugZero/odmount
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/odmntd --remote onedrive: --mount %h/OneDrive
+ExecStop=/usr/bin/fusermount3 -uz %h/OneDrive
+Restart=on-failure
+RestartSec=3
+# Do not set NoNewPrivileges=true: /usr/bin/fusermount3 relies on its setuid bit
+# to mount and unmount FUSE filesystems for non-root systemd user services.
+
+[Install]
+WantedBy=default.target

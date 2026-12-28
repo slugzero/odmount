@@ -1,0 +1,762 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ODmount – OneDrive Cache &amp; Pinning</title>
+  <link rel="icon" type="image/png" href="/icon.png">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --ok-bg: #dcfce7;
+      --ok-fg: #166534;
+      --warn-bg: #fef3c7;
+      --warn-fg: #92400e;
+      --err-bg: #fee2e2;
+      --err-fg: #991b1b;
+      --pin-bg: #dbeafe;
+      --pin-fg: #1e40af;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a;
+        --card: #1e293b;
+        --border: #334155;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #3b82f6;
+        --accent-hover: #60a5fa;
+        --ok-bg: #064e3b;
+        --ok-fg: #a7f3d0;
+        --warn-bg: #78350f;
+        --warn-fg: #fde68a;
+        --err-bg: #7f1d1d;
+        --err-fg: #fecaca;
+        --pin-bg: #1e3a8a;
+        --pin-fg: #bfdbfe;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 1.5rem 1rem 3rem;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, sans-serif;
+      line-height: 1.5;
+    }
+    .container { max-width: 1080px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1rem;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 1.25rem;
+    }
+    h1 { margin: 0; font-size: 1.5rem; display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+    .sub { color: var(--muted); font-size: 0.875rem; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 1rem;
+    }
+    .stat-label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-value { font-size: 1.15rem; font-weight: 600; margin-top: 0.15rem; word-break: break-all; }
+    .bar-wrap { height: 10px; background: var(--border); border-radius: 999px; overflow: hidden; margin-top: 0.6rem; display: flex; }
+    .bar-pinned { background: var(--accent); height: 100%; }
+    .bar-lru { background: #10b981; height: 100%; }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
+    .badge-online { background: var(--ok-bg); color: var(--ok-fg); }
+    .badge-offline { background: var(--warn-bg); color: var(--warn-fg); }
+    .badge-conflict { background: var(--err-bg); color: var(--err-fg); }
+    .badge-pin { background: var(--pin-bg); color: var(--pin-fg); }
+    .badge-muted { background: var(--border); color: var(--muted); }
+    button, select {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 0.35rem 0.7rem;
+      font-size: 0.82rem;
+      font-weight: 500;
+    }
+    button:hover, select:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    button.primary:hover { background: var(--accent-hover); }
+    .breadcrumbs { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; margin-bottom: 0.75rem; font-size: 0.95rem; }
+    .crumb { cursor: pointer; color: var(--accent); font-weight: 500; }
+    .crumb:hover { text-decoration: underline; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 0.6rem 0.5rem; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; }
+    .entry-link { cursor: pointer; color: var(--accent); font-weight: 500; }
+    .entry-link:hover { text-decoration: underline; }
+    .actions { display: flex; gap: 0.4rem; flex-wrap: wrap; align-items: center; }
+    .dump-row { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
+    .upload-list { margin-top: 0.75rem; border-top: 1px solid var(--border); padding-top: 0.6rem; font-size: 0.85rem; }
+    .upload-item { display: flex; justify-content: space-between; gap: 1rem; padding: 0.25rem 0; }
+    input[type="text"] {
+      flex: 1;
+      min-width: 240px;
+      padding: 0.45rem 0.7rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+    }
+    #toast {
+      margin-top: 0.6rem;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>
+          <img src="/icon.png" alt="ODmount" style="width:28px;height:28px;vertical-align:middle;border-radius:6px;margin-right:0.25rem;">
+          ODmount
+          <span id="conn-badge" class="badge badge-muted" data-i18n="status.connecting">Connecting…</span>
+          <span id="sync-badge" class="badge badge-pin" style="display:none;" data-i18n="status.syncing">Syncing…</span>
+          <span id="conflict-badge" class="badge badge-conflict" style="display:none;"></span>
+        </h1>
+        <div class="sub" id="mount-info" data-i18n="header.loading_mount">Loading mount information…</div>
+      </div>
+      <div class="actions">
+        <button id="btn-sync" class="primary" data-i18n="action.sync_now">Sync now</button>
+        <button id="btn-refresh" data-i18n="action.refresh">Refresh view</button>
+        <select id="lang-select" aria-label="Language" data-i18n-aria-label="lang.label">
+          <option value="en">English</option>
+          <option value="de">Deutsch</option>
+        </select>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="grid">
+        <div>
+          <div class="stat-label" data-i18n="stats.unpinned_cache">Unpinned cache (LRU limit)</div>
+          <div class="stat-value" id="cache-text">–</div>
+          <div class="bar-wrap">
+            <div id="bar-pinned" class="bar-pinned" style="width:0%" title="Unpinned protected (dirty / local)" data-i18n-title="stats.unpinned_protected_title"></div>
+            <div id="bar-lru" class="bar-lru" style="width:0%" title="Unpinned (LRU)" data-i18n-title="stats.unpinned_lru_title"></div>
+          </div>
+        </div>
+        <div>
+          <div class="stat-label" data-i18n="stats.pinned_extra">Pinned (additional)</div>
+          <div class="stat-value" id="pin-stats">–</div>
+          <div class="sub" id="pin-sub"></div>
+        </div>
+        <div>
+          <div class="stat-label" data-i18n="stats.transfers">Uploads &amp; Downloads</div>
+          <div class="stat-value" id="dl-stats">–</div>
+        </div>
+        <div>
+          <div class="stat-label" data-i18n="stats.last_sync">Last delta sync</div>
+          <div class="stat-value" id="sync-time">–</div>
+        </div>
+      </div>
+      <div id="uploads-box" class="upload-list" style="display:none;"></div>
+      <div id="quota-warn" style="display:none; margin-top:0.75rem;" class="badge badge-offline" data-i18n="stats.quota_warn">
+        Note: Unsynced/local unpinned files exceed the configured LRU cache limit (never evicted).
+      </div>
+    </section>
+
+    <section id="conflicts-card" class="card" style="display:none; border-color: var(--err-fg);">
+      <div class="stat-label" style="color: var(--err-fg); margin-bottom:0.5rem;" data-i18n="conflicts.title">Sync conflicts (local &amp; cloud edits collided)</div>
+      <div class="sub" style="margin-bottom:0.6rem;" data-i18n="conflicts.desc">
+        Local offline/dirty edits were safely preserved as conflict copies and also uploaded to OneDrive:
+      </div>
+      <div id="conflicts-list"></div>
+    </section>
+
+    <section class="card">
+      <div class="breadcrumbs" id="breadcrumbs"></div>
+      <table>
+        <thead>
+          <tr>
+            <th data-i18n="table.name">Name</th>
+            <th data-i18n="table.size">Size</th>
+            <th data-i18n="table.pin_status">Pin status</th>
+            <th data-i18n="table.cache_status">Status / Cache</th>
+            <th data-i18n="table.actions">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="entries-body">
+          <tr><td colspan="5" data-i18n="table.loading">Loading directory…</td></tr>
+        </tbody>
+      </table>
+      <div id="toast"></div>
+    </section>
+
+    <section class="card">
+      <div class="stat-label" style="margin-bottom:0.5rem;" data-i18n="dump.title">Full export / emergency dump</div>
+      <div class="dump-row">
+        <input type="text" id="dump-target" placeholder="Target directory on local filesystem (e.g. /home/user/Backup/OneDrive)" data-i18n-placeholder="dump.placeholder">
+        <label style="font-size:0.85rem; display:flex; align-items:center; gap:0.35rem;">
+          <input type="checkbox" id="dump-offline">
+          <span data-i18n="dump.offline_only">Locally cached files only (--offline-only)</span>
+        </label>
+        <button id="btn-dump" data-i18n="dump.export_btn">Export current folder</button>
+      </div>
+      <div id="dump-result" class="sub" style="margin-top:0.5rem;"></div>
+    </section>
+  </div>
+
+  <script>
+    const SUPPORTED_LANGS = ["en", "de"];
+    const LANG_STORAGE_KEY = "odmnt_lang";
+    const catalogCache = {};
+
+    let currentLang = "en";
+    let currentDict = {};
+    let currentPath = "";
+    let lastStatus = null;
+    let lastEntries = null;
+    let lastDirError = null;
+    let lastDirRefreshMs = 0;
+    let dirRefreshTimer = null;
+
+    function t(key, vars) {
+      let str = currentDict[key];
+      if (str === undefined && catalogCache.en) {
+        str = catalogCache.en[key];
+      }
+      if (str === undefined) {
+        str = key;
+      }
+      if (vars) {
+        for (const [k, v] of Object.entries(vars)) {
+          str = str.replaceAll("{" + k + "}", String(v));
+        }
+      }
+      return str;
+    }
+
+    async function loadCatalog(lang) {
+      if (catalogCache[lang]) {
+        return catalogCache[lang];
+      }
+      try {
+        const res = await fetch("/i18n/" + encodeURIComponent(lang) + ".json");
+        if (!res.ok) throw new Error(res.statusText);
+        const data = await res.json();
+        catalogCache[lang] = data;
+        return data;
+      } catch (_) {
+        return catalogCache.en || {};
+      }
+    }
+
+    function applyStaticTranslations() {
+      document.documentElement.lang = currentLang;
+      document.title = t("page.title");
+      for (const el of document.querySelectorAll("[data-i18n]")) {
+        el.textContent = t(el.getAttribute("data-i18n"));
+      }
+      for (const el of document.querySelectorAll("[data-i18n-placeholder]")) {
+        el.setAttribute("placeholder", t(el.getAttribute("data-i18n-placeholder")));
+      }
+      for (const el of document.querySelectorAll("[data-i18n-title]")) {
+        el.setAttribute("title", t(el.getAttribute("data-i18n-title")));
+      }
+      for (const el of document.querySelectorAll("[data-i18n-aria-label]")) {
+        el.setAttribute("aria-label", t(el.getAttribute("data-i18n-aria-label")));
+      }
+    }
+
+    async function setLanguage(lang) {
+      const normalized = SUPPORTED_LANGS.includes(lang) ? lang : "en";
+      await loadCatalog("en");
+      currentDict = normalized === "en" ? (catalogCache.en || {}) : await loadCatalog(normalized);
+      currentLang = normalized;
+      try {
+        localStorage.setItem(LANG_STORAGE_KEY, currentLang);
+      } catch (_) {}
+      const select = document.getElementById("lang-select");
+      if (select) select.value = currentLang;
+      applyStaticTranslations();
+      if (lastStatus) {
+        renderStatus(lastStatus);
+      }
+      if (lastDirError !== null) {
+        renderDirError(lastDirError);
+      } else if (lastEntries !== null) {
+        renderEntries(lastEntries);
+      }
+    }
+
+    function scheduleDirRefresh(immediate) {
+      const now = Date.now();
+      if (immediate || now - lastDirRefreshMs >= 1500) {
+        if (dirRefreshTimer) {
+          clearTimeout(dirRefreshTimer);
+          dirRefreshTimer = null;
+        }
+        lastDirRefreshMs = now;
+        loadDir(currentPath);
+        return;
+      }
+      if (!dirRefreshTimer) {
+        dirRefreshTimer = setTimeout(() => {
+          dirRefreshTimer = null;
+          lastDirRefreshMs = Date.now();
+          loadDir(currentPath);
+        }, 1500 - (now - lastDirRefreshMs));
+      }
+    }
+
+    function fmtBytes(b) {
+      if (!b || b <= 0) return "0 B";
+      const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+      let i = 0, val = b;
+      while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
+      return val.toFixed(i === 0 ? 0 : 1) + " " + units[i];
+    }
+
+    function showToast(msg) {
+      document.getElementById("toast").textContent = msg;
+    }
+
+    function makeBadge(className, text) {
+      const span = document.createElement("span");
+      span.className = className;
+      span.textContent = text;
+      return span;
+    }
+
+    function renderStatus(st) {
+      const badge = document.getElementById("conn-badge");
+      if (st.online) {
+        badge.textContent = t("status.online");
+        badge.className = "badge badge-online";
+      } else {
+        badge.textContent = t("status.offline");
+        badge.className = "badge badge-offline";
+      }
+
+      const cBadge = document.getElementById("conflict-badge");
+      const cCard = document.getElementById("conflicts-card");
+      const cList = document.getElementById("conflicts-list");
+      const conflicts = st.conflicts || [];
+      if (conflicts.length > 0) {
+        cBadge.textContent = conflicts.length === 1
+          ? t("status.conflict_one")
+          : t("status.conflict_many", { count: conflicts.length });
+        cBadge.style.display = "inline-block";
+        cCard.style.display = "block";
+        cList.textContent = "";
+        for (const c of conflicts) {
+          const parentDir = c.conflict_path.includes("/") ? c.conflict_path.slice(0, c.conflict_path.lastIndexOf("/")) : "";
+          const ts = c.detected_at ? new Date(c.detected_at).toLocaleString() : "";
+
+          const row = document.createElement("div");
+          row.className = "upload-item";
+          row.style.alignItems = "center";
+
+          const span = document.createElement("span");
+          span.appendChild(document.createTextNode("⚠️ " + t("conflicts.original")));
+          const origCode = document.createElement("code");
+          origCode.textContent = c.original_path;
+          span.appendChild(origCode);
+
+          span.appendChild(document.createTextNode(t("conflicts.saved_copy")));
+          const link = document.createElement("span");
+          link.className = "entry-link";
+          link.addEventListener("click", () => loadDir(parentDir));
+          const confCode = document.createElement("code");
+          confCode.textContent = c.conflict_path;
+          link.appendChild(confCode);
+          span.appendChild(link);
+
+          span.appendChild(document.createTextNode(" "));
+          const tsSpan = document.createElement("span");
+          tsSpan.className = "sub";
+          tsSpan.textContent = `(${ts})`;
+          span.appendChild(tsSpan);
+
+          const btn = document.createElement("button");
+          btn.textContent = t("conflicts.mark_resolved");
+          btn.addEventListener("click", () => resolveConflict(c.id));
+
+          row.append(span, btn);
+          cList.appendChild(row);
+        }
+      } else {
+        cBadge.style.display = "none";
+        cCard.style.display = "none";
+        cList.textContent = "";
+      }
+
+      const syncBadge = document.getElementById("sync-badge");
+      const upCount = st.active_uploads || 0;
+      const qCount = st.queued_uploads || 0;
+      const dlCount = st.active_downloads || 0;
+      if (st.syncing) {
+        const baseLabel = st.bootstrapped ? t("status.syncing") : t("status.indexing");
+        syncBadge.textContent = (st.sync_items > 0) ? `${baseLabel} (${st.sync_items.toLocaleString()})` : baseLabel;
+        syncBadge.style.display = "inline-block";
+      } else if (upCount > 0 || qCount > 0 || dlCount > 0) {
+        const parts = [];
+        if (upCount > 0 || qCount > 0) {
+          parts.push(t("status.upload_badge", { active: upCount, queued: qCount }));
+        }
+        if (dlCount > 0) {
+          parts.push(t("status.download_badge", { active: dlCount }));
+        }
+        syncBadge.textContent = parts.join(" · ");
+        syncBadge.style.display = "inline-block";
+      } else {
+        syncBadge.style.display = "none";
+      }
+
+      document.getElementById("mount-info").textContent =
+        t("header.mount_info", { remote: st.remote, mount: st.mount_point, cache: st.cache_dir });
+
+      const maxText = st.cache_max_bytes > 0 ? fmtBytes(st.cache_max_bytes) : t("stats.unlimited");
+      const unpinnedBytes = (st.cache_unpinned_bytes !== undefined)
+        ? st.cache_unpinned_bytes
+        : Math.max(0, st.cache_used_bytes - st.cache_pinned_bytes);
+      const unpinnedProtected = st.cache_unpinned_protected_bytes || 0;
+      document.getElementById("cache-text").textContent =
+        `${fmtBytes(unpinnedBytes)} / ${maxText}`;
+      document.getElementById("pin-stats").textContent =
+        `${fmtBytes(st.cache_pinned_bytes)}`;
+      const dirtyBytes = st.cache_dirty_bytes || 0;
+      document.getElementById("pin-sub").textContent = dirtyBytes > 0
+        ? t("stats.total_blobs_dirty", { total: fmtBytes(st.cache_used_bytes), count: st.cached_blob_count, dirty: fmtBytes(dirtyBytes) })
+        : t("stats.total_blobs", { total: fmtBytes(st.cache_used_bytes), count: st.cached_blob_count });
+      document.getElementById("dl-stats").textContent =
+        t("stats.transfers_summary", {
+          up: st.active_uploads || 0,
+          queued: st.queued_uploads || 0,
+          dl: st.active_downloads || 0,
+          pin: st.pending_pin_jobs || 0
+        });
+      document.getElementById("sync-time").textContent =
+        st.last_delta_sync && !st.last_delta_sync.startsWith("0001")
+          ? new Date(st.last_delta_sync).toLocaleTimeString()
+          : (st.syncing ? t("stats.running") : "–");
+
+      const uBox = document.getElementById("uploads-box");
+      const uploads = st.uploads || [];
+      const downloads = st.downloads || [];
+      if (uploads.length > 0 || downloads.length > 0) {
+        uBox.style.display = "block";
+        uBox.textContent = "";
+        const appendTransfer = (icon, path, doneBytes, totalBytes) => {
+          const row = document.createElement("div");
+          row.className = "upload-item";
+          const left = document.createElement("span");
+          left.appendChild(document.createTextNode(icon + " "));
+          const code = document.createElement("code");
+          code.textContent = path;
+          left.appendChild(code);
+          const right = document.createElement("span");
+          const pct = totalBytes > 0 ? Math.min(100, Math.floor((doneBytes * 100) / totalBytes)) : 0;
+          right.textContent = totalBytes > 0
+            ? `${fmtBytes(doneBytes)} / ${fmtBytes(totalBytes)} (${pct}%)`
+            : `${fmtBytes(doneBytes)}`;
+          row.append(left, right);
+          uBox.appendChild(row);
+        };
+        for (const u of uploads) {
+          appendTransfer("⬆️", u.path, u.uploaded_bytes || 0, u.total_bytes || 0);
+        }
+        for (const d of downloads) {
+          appendTransfer("⬇️", d.path, d.downloaded_bytes || 0, d.total_bytes || 0);
+        }
+      } else {
+        uBox.style.display = "none";
+        uBox.textContent = "";
+      }
+
+      if (st.cache_max_bytes > 0) {
+        const protPct = Math.min(100, (unpinnedProtected / st.cache_max_bytes) * 100);
+        const cleanUnpinned = Math.max(0, unpinnedBytes - unpinnedProtected);
+        const lruPct = Math.min(100 - protPct, (cleanUnpinned / st.cache_max_bytes) * 100);
+        document.getElementById("bar-pinned").style.width = protPct + "%";
+        document.getElementById("bar-lru").style.width = lruPct + "%";
+      } else {
+        document.getElementById("bar-pinned").style.width = "0%";
+        document.getElementById("bar-lru").style.width = "0%";
+      }
+      document.getElementById("quota-warn").style.display = st.over_quota_warning ? "inline-block" : "none";
+    }
+
+    function applyStatus(st) {
+      const prev = lastStatus;
+      lastStatus = st;
+      renderStatus(st);
+
+      // Auto-refresh directory table when sync, upload, or download activity changes
+      if (prev) {
+        const syncChanged = prev.syncing !== st.syncing || prev.bootstrapped !== st.bootstrapped;
+        const finishedAll = ((prev.active_uploads || 0) > 0 && (st.active_uploads || 0) === 0 && (st.queued_uploads || 0) === 0) ||
+                            ((prev.active_downloads || 0) > 0 && (st.active_downloads || 0) === 0);
+        const conflictChanged = prev.conflict_count !== st.conflict_count;
+        const countsChanged = (prev.active_uploads !== st.active_uploads) ||
+                              (prev.queued_uploads !== st.queued_uploads) ||
+                              (prev.active_downloads !== st.active_downloads) ||
+                              ((st.active_uploads || 0) > 0) ||
+                              ((st.active_downloads || 0) > 0);
+        if (syncChanged || finishedAll || conflictChanged) {
+          scheduleDirRefresh(true);
+        } else if (countsChanged) {
+          scheduleDirRefresh(false);
+        }
+      }
+    }
+
+    function renderBreadcrumbs(path) {
+      const el = document.getElementById("breadcrumbs");
+      el.textContent = "";
+      const rootSpan = document.createElement("span");
+      rootSpan.className = "crumb";
+      rootSpan.textContent = "OneDrive (/)";
+      rootSpan.addEventListener("click", () => loadDir(""));
+      el.appendChild(rootSpan);
+
+      if (!path) return;
+      const parts = path.split("/");
+      let acc = "";
+      for (const part of parts) {
+        acc = acc ? acc + "/" + part : part;
+        const sep = document.createElement("span");
+        sep.textContent = " / ";
+        el.appendChild(sep);
+
+        const c = document.createElement("span");
+        c.className = "crumb";
+        c.textContent = part;
+        const target = acc;
+        c.addEventListener("click", () => loadDir(target));
+        el.appendChild(c);
+      }
+    }
+
+    function renderDirError(errText) {
+      const tbody = document.getElementById("entries-body");
+      tbody.textContent = "";
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.textContent = errText;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }
+
+    function renderEntries(entries) {
+      const tbody = document.getElementById("entries-body");
+      tbody.textContent = "";
+      if (!entries || entries.length === 0) {
+        const msg = (lastStatus && lastStatus.syncing && !lastStatus.bootstrapped)
+          ? t("table.indexing_empty")
+          : t("table.empty");
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 5;
+        td.className = "sub";
+        td.textContent = msg;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      for (const e of entries) {
+        const tr = document.createElement("tr");
+
+        const tdName = document.createElement("td");
+        if (e.is_dir) {
+          const a = document.createElement("span");
+          a.className = "entry-link";
+          a.textContent = "📁 " + e.name;
+          a.addEventListener("click", () => loadDir(e.path));
+          tdName.appendChild(a);
+        } else {
+          tdName.appendChild(document.createTextNode("📄 " + e.name + " "));
+          if (e.conflict) {
+            tdName.appendChild(makeBadge("badge badge-conflict", t("badge.conflict")));
+          }
+        }
+
+        const tdSize = document.createElement("td");
+        tdSize.textContent = e.is_dir ? "–" : fmtBytes(e.size);
+
+        const tdPin = document.createElement("td");
+        if (e.pin === "pinned") {
+          tdPin.appendChild(makeBadge("badge badge-pin", t("badge.pinned")));
+        } else if (e.pin === "inherited") {
+          tdPin.appendChild(makeBadge("badge badge-pin", t("badge.inherited")));
+        } else {
+          tdPin.appendChild(makeBadge("sub", "–"));
+        }
+
+        const tdCache = document.createElement("td");
+        if (e.is_dir) {
+          tdCache.appendChild(makeBadge("sub", t("badge.folder")));
+        } else if (e.hydration === "uploading") {
+          const pct = e.size > 0 ? Math.min(100, Math.floor(((e.uploaded_bytes || 0) * 100) / e.size)) : 0;
+          tdCache.appendChild(makeBadge("badge badge-pin", t("badge.uploading", { pct })));
+        } else if (e.hydration === "downloading") {
+          const pct = e.size > 0 ? Math.min(100, Math.floor(((e.downloaded_bytes || 0) * 100) / e.size)) : 0;
+          tdCache.appendChild(makeBadge("badge badge-pin", t("badge.downloading", { pct })));
+        } else if (e.hydration === "queued") {
+          tdCache.appendChild(makeBadge("badge badge-offline", t("badge.queued")));
+        } else if (e.hydration === "hydrated") {
+          tdCache.appendChild(makeBadge("badge badge-online", t("badge.cached")));
+        } else if (e.hydration === "stale") {
+          tdCache.appendChild(makeBadge("badge badge-offline", t("badge.stale")));
+        } else {
+          tdCache.appendChild(makeBadge("badge badge-muted", t("badge.cloud_only")));
+        }
+
+        const tdAct = document.createElement("td");
+        tdAct.className = "actions";
+        if (e.pin === "pinned") {
+          const btnUnpin = document.createElement("button");
+          btnUnpin.textContent = t("action.unpin");
+          btnUnpin.addEventListener("click", () => apiAction("/v1/pins", "DELETE", { path: e.path, recursive: true }, t("toast.unpinned", { name: e.name })));
+          tdAct.appendChild(btnUnpin);
+        } else {
+          const btnPin = document.createElement("button");
+          btnPin.textContent = t("action.pin");
+          btnPin.addEventListener("click", () => apiAction("/v1/pins", "POST", { path: e.path, recursive: true }, t("toast.pinned", { name: e.name })));
+          tdAct.appendChild(btnPin);
+        }
+
+        if ((!e.is_dir && e.hydration === "hydrated" && e.pin === "unpinned") || (e.is_dir && e.pin === "unpinned")) {
+          const btnEvict = document.createElement("button");
+          btnEvict.textContent = t("action.evict");
+          btnEvict.addEventListener("click", () => apiAction("/v1/cache/evict", "POST", { path: e.path, recursive: true }, t("toast.evicted", { name: e.name })));
+          tdAct.appendChild(btnEvict);
+        }
+
+        tr.append(tdName, tdSize, tdPin, tdCache, tdAct);
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function loadDir(path) {
+      currentPath = path || "";
+      renderBreadcrumbs(currentPath);
+      try {
+        const res = await fetch("/v1/entries?path=" + encodeURIComponent(currentPath));
+        if (!res.ok) throw new Error(await res.text());
+        const entries = await res.json();
+        lastDirError = null;
+        lastEntries = entries;
+        renderEntries(entries);
+      } catch (err) {
+        lastEntries = null;
+        lastDirError = String(err);
+        renderDirError(lastDirError);
+      }
+    }
+
+    async function apiAction(url, method, body, okMsg) {
+      try {
+        const headers = method !== "GET" ? { "Content-Type": "application/json" } : {};
+        const res = await fetch(url, {
+          method,
+          headers,
+          body: body ? JSON.stringify(body) : undefined
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || res.statusText);
+        showToast(okMsg);
+        await loadDir(currentPath);
+      } catch (err) {
+        showToast(t("toast.error", { msg: err.message }));
+      }
+    }
+
+    async function triggerSync() {
+      showToast(t("toast.syncing"));
+      await apiAction("/v1/sync", "POST", null, t("toast.sync_done"));
+    }
+
+    async function resolveConflict(id) {
+      await apiAction("/v1/conflicts", "DELETE", { id }, t("toast.conflict_resolved"));
+      fetch("/v1/status").then(r => r.json()).then(applyStatus).catch(() => {});
+    }
+
+    async function runDump() {
+      const target = document.getElementById("dump-target").value.trim();
+      const offlineOnly = document.getElementById("dump-offline").checked;
+      const out = document.getElementById("dump-result");
+      if (!target) {
+        out.textContent = t("dump.missing_target");
+        return;
+      }
+      out.textContent = t("dump.running");
+      try {
+        const res = await fetch("/v1/dump", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source_path: currentPath, target_dir: target, offline_only: offlineOnly })
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.error || res.statusText);
+        out.textContent = t("dump.done", {
+          cache: d.files_exported_from_cache,
+          remote: d.files_exported_from_remote,
+          skipped: d.files_skipped_offline,
+          bytes: fmtBytes(d.bytes_written)
+        });
+      } catch (err) {
+        out.textContent = t("dump.failed", { msg: err.message });
+      }
+    }
+
+    function connectEvents() {
+      const es = new EventSource("/v1/events");
+      es.addEventListener("status", (ev) => {
+        try { applyStatus(JSON.parse(ev.data)); } catch (_) {}
+      });
+      es.onerror = () => {
+        fetch("/v1/status").then(r => r.json()).then(applyStatus).catch(() => {});
+      };
+    }
+
+    document.getElementById("btn-sync").addEventListener("click", triggerSync);
+    document.getElementById("btn-refresh").addEventListener("click", () => loadDir(currentPath));
+    document.getElementById("btn-dump").addEventListener("click", runDump);
+    document.getElementById("lang-select").addEventListener("change", (ev) => setLanguage(ev.target.value));
+
+    (async function init() {
+      let saved = "en";
+      try {
+        saved = localStorage.getItem(LANG_STORAGE_KEY) || "en";
+      } catch (_) {}
+      await setLanguage(saved);
+      fetch("/v1/status").then(r => r.json()).then(applyStatus).catch(() => {});
+      loadDir("");
+      connectEvents();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+# ODmount .odignore template
+# Copy to <mount>/.odignore (or any subdirectory) to keep matching paths local-only.
+# Synced across devices via OneDrive. Uses .gitignore syntax.
+# Note: .odignore and .odmnt.perm can never be ignored.
+
+# Python bytecode & tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editor & Office lock/swap files
+.~lock.*
+~$*
+*.swp
+*.swo
+*~
+.#*
+\#*#
+
+# OS metadata junk
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+.Spotlight-V100/
+.Trashes/
+
+# Optional: JavaScript / Node (uncomment only if safe to skip — node_modules/ can contain local changes)
+# node_modules/
+# .next/
+# .nuxt/
+# .turbo/
+
+# Optional: virtual environments & build caches (uncomment only if safe to skip — venvs can contain local changes)
+# .venv/
+# venv/
+# target/
+# .gradle/
+# .cache/

@@ -1,0 +1,230 @@
+name: Bump Upstream Dependencies
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Upstream module to bump'
+        type: choice
+        default: all
+        options:
+          - all
+          - rclone
+          - go-fuse
+          - sqlite
+      version:
+        description: 'Target version (e.g. latest or v1.77.0; only used when target != all)'
+        type: string
+        default: latest
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: bump-upstream
+  cancel-in-progress: true
+
+jobs:
+  bump:
+    name: Bump & Verify Upstream Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Export Go cache paths
+        run: |
+          echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$(go env GOMODCACHE)" >> "$GITHUB_ENV"
+
+      - name: Bump selected upstream modules
+        id: bump
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target || 'all' }}
+          VERSION: ${{ inputs.version || 'latest' }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$VERSION" =~ ^(latest|v[0-9A-Za-z.+-]+)$ ]]; then
+            echo "Error: invalid version '$VERSION'" >&2
+            exit 1
+          fi
+
+          if [[ "$TARGET" == "all" && "$VERSION" != "latest" ]]; then
+            echo "Error: explicit version '$VERSION' requires selecting a single target (not 'all')." >&2
+            exit 1
+          fi
+
+          MOD_RCLONE="github.com/rclone/rclone"
+          MOD_GOFUSE="github.com/hanwen/go-fuse/v2"
+          MOD_SQLITE="modernc.org/sqlite"
+
+          OLD_RCLONE="$(go list -m -f '{{.Version}}' "$MOD_RCLONE")"
+          OLD_GOFUSE="$(go list -m -f '{{.Version}}' "$MOD_GOFUSE")"
+          OLD_SQLITE="$(go list -m -f '{{.Version}}' "$MOD_SQLITE")"
+
+          case "$TARGET" in
+            all)
+              CGO_ENABLED=0 go get "${MOD_RCLONE}@latest" "${MOD_GOFUSE}@latest" "${MOD_SQLITE}@latest"
+              ;;
+            rclone)
+              CGO_ENABLED=0 go get "${MOD_RCLONE}@${VERSION}"
+              ;;
+            go-fuse)
+              CGO_ENABLED=0 go get "${MOD_GOFUSE}@${VERSION}"
+              ;;
+            sqlite)
+              CGO_ENABLED=0 go get "${MOD_SQLITE}@${VERSION}"
+              ;;
+            *)
+              echo "Error: unknown target '$TARGET'" >&2
+              exit 1
+              ;;
+          esac
+
+          CGO_ENABLED=0 go mod tidy
+
+          if git diff --quiet go.mod go.sum; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "All selected upstream dependencies are already up to date."
+            exit 0
+          fi
+
+          NEW_RCLONE="$(go list -m -f '{{.Version}}' "$MOD_RCLONE")"
+          NEW_GOFUSE="$(go list -m -f '{{.Version}}' "$MOD_GOFUSE")"
+          NEW_SQLITE="$(go list -m -f '{{.Version}}' "$MOD_SQLITE")"
+
+          if [[ "$TARGET" == "all" ]]; then
+            COMMIT_MSG="chore(deps): bump upstream dependencies"
+            PR_TITLE="chore(deps): bump upstream dependencies"
+          else
+            COMMIT_MSG="chore(deps): bump ${TARGET} to ${VERSION}"
+            PR_TITLE="chore(deps): bump ${TARGET} to ${VERSION}"
+            case "$TARGET" in
+              rclone)
+                COMMIT_MSG="chore(deps): bump rclone to ${NEW_RCLONE}"
+                PR_TITLE="chore(deps): bump rclone to ${NEW_RCLONE}"
+                ;;
+              go-fuse)
+                COMMIT_MSG="chore(deps): bump go-fuse to ${NEW_GOFUSE}"
+                PR_TITLE="chore(deps): bump go-fuse to ${NEW_GOFUSE}"
+                ;;
+              sqlite)
+                COMMIT_MSG="chore(deps): bump modernc.org/sqlite to ${NEW_SQLITE}"
+                PR_TITLE="chore(deps): bump modernc.org/sqlite to ${NEW_SQLITE}"
+                ;;
+            esac
+          fi
+
+          cat > bump-summary.md <<EOF
+          Automated upstream dependency update triggered by \`${{ github.event_name }}\` (target: \`${TARGET}\`, requested version: \`${VERSION}\`).
+
+          ### Version Changes
+
+          | Module | Before | After |
+          | :--- | :--- | :--- |
+          | \`${MOD_RCLONE}\` | \`${OLD_RCLONE}\` | \`${NEW_RCLONE}\` |
+          | \`${MOD_GOFUSE}\` | \`${OLD_GOFUSE}\` | \`${NEW_GOFUSE}\` |
+          | \`${MOD_SQLITE}\` | \`${OLD_SQLITE}\` | \`${NEW_SQLITE}\` |
+
+          ### Verification Run in This Workflow
+
+          - [x] Zero-fork guardrail (\`go.mod\` has no \`replace\` directives for \`rclone\` or \`go-fuse\`)
+          - [x] \`make lint\` (\`go vet\` + \`gofmt\`)
+          - [x] \`make build\` (\`CGO_ENABLED=0\`, static linkage verified)
+          - [x] \`make test-unit\` (\`CGO_ENABLED=0\`)
+          - [x] \`make test-race\` (\`CGO_ENABLED=1 -race\`)
+          - [x] \`make test-integration\` (real FUSE with \`fuse3\`, zero skipped tests)
+          EOF
+
+          {
+            echo "changed=true"
+            echo "commit_msg=${COMMIT_MSG}"
+            echo "pr_title=${PR_TITLE}"
+          } >> "$GITHUB_OUTPUT"
+
+          cat bump-summary.md
+
+      - name: Enforce zero-fork guardrail
+        if: steps.bump.outputs.changed == 'true'
+        run: |
+          if grep -E '^[[:space:]]*replace[[:space:]]+github\.com/(rclone/rclone|hanwen/go-fuse)' go.mod; then
+            echo "Error: forbidden replace directive found in go.mod (zero-fork policy)" >&2
+            exit 1
+          fi
+
+      - name: Run lint
+        if: steps.bump.outputs.changed == 'true'
+        run: make lint
+
+      - name: Build and verify static linkage (Zero-CGo)
+        if: steps.bump.outputs.changed == 'true'
+        run: |
+          make build
+          for b in bin/odmntd bin/odmnt bin/odmnt-webopen; do
+            file "$b"
+            file "$b" | grep -q "statically linked"
+          done
+
+      - name: Run unit tests
+        if: steps.bump.outputs.changed == 'true'
+        run: make test-unit
+
+      - name: Run race tests
+        if: steps.bump.outputs.changed == 'true'
+        run: make test-race
+
+      - name: Install fuse3
+        if: steps.bump.outputs.changed == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3
+          ls -la /dev/fuse
+          fusermount3 --version
+
+      - name: Run integration tests without skipping FUSE
+        if: steps.bump.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          make test-integration | tee integration.log
+          if grep -q -- "--- SKIP:" integration.log; then
+            echo "Error: one or more integration tests were skipped on CI" >&2
+            exit 1
+          fi
+
+      - name: Push branch and open or update PR
+        if: steps.bump.outputs.changed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_MSG: ${{ steps.bump.outputs.commit_msg }}
+          PR_TITLE: ${{ steps.bump.outputs.pr_title }}
+        run: |
+          set -euo pipefail
+          BRANCH="chore/bump-upstream"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          git add go.mod go.sum
+          git commit -m "$COMMIT_MSG"
+          git push --force origin "$BRANCH"
+
+          EXISTING_PR="$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number')"
+          if [[ -n "$EXISTING_PR" && "$EXISTING_PR" != "null" ]]; then
+            gh pr edit "$EXISTING_PR" --title "$PR_TITLE" --body-file bump-summary.md
+            echo "Updated PR #${EXISTING_PR}"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$PR_TITLE" --body-file bump-summary.md
+          fi

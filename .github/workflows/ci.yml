@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint & Guardrails
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Export Go cache paths
+        run: |
+          echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$(go env GOMODCACHE)" >> "$GITHUB_ENV"
+
+      - name: Run format check and go vet
+        run: make lint
+
+      - name: Verify Go modules
+        run: go mod verify
+
+      - name: Enforce zero-fork guardrail
+        run: |
+          if grep -E '^[[:space:]]*replace[[:space:]]+github\.com/(rclone/rclone|hanwen/go-fuse)' go.mod; then
+            echo "Error: forbidden replace directive found in go.mod (zero-fork policy)" >&2
+            exit 1
+          fi
+
+  build:
+    name: Build (Zero-CGo)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Export Go cache paths
+        run: |
+          echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$(go env GOMODCACHE)" >> "$GITHUB_ENV"
+
+      - name: Build linux/amd64 binaries
+        run: make build
+
+      - name: Verify static linkage and --version (linux/amd64)
+        run: |
+          for b in bin/odmntd bin/odmnt bin/odmnt-webopen; do
+            file "$b"
+            file "$b" | grep -q "statically linked"
+          done
+          ./bin/odmntd --version
+          ./bin/odmnt --version
+          ./bin/odmnt-webopen --version
+
+      - name: Cross-compile linux/arm64 binaries
+        run: |
+          mkdir -p dist/linux-arm64
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o dist/linux-arm64/ ./cmd/...
+          for b in dist/linux-arm64/odmntd dist/linux-arm64/odmnt dist/linux-arm64/odmnt-webopen; do
+            file "$b"
+            file "$b" | grep -q "ARM aarch64"
+            file "$b" | grep -q "statically linked"
+          done
+
+      - name: Upload linux/amd64 build artifact
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: odmount-linux-amd64
+          retention-days: 14
+          path: |
+            bin/odmntd
+            bin/odmnt
+            bin/odmnt-webopen
+
+  test-unit:
+    name: Unit Tests (CGO_ENABLED=0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Export Go cache paths
+        run: |
+          echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$(go env GOMODCACHE)" >> "$GITHUB_ENV"
+
+      - name: Run unit tests
+        run: make test-unit
+
+  test-race:
+    name: Race Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Export Go cache paths
+        run: |
+          echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$(go env GOMODCACHE)" >> "$GITHUB_ENV"
+
+      - name: Run race detector tests
+        run: make test-race
+
+  test-integration:
+    name: Integration Tests (FUSE)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Export Go cache paths
+        run: |
+          echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$(go env GOMODCACHE)" >> "$GITHUB_ENV"
+
+      - name: Install fuse3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3
+          ls -la /dev/fuse
+          fusermount3 --version
+
+      - name: Run integration tests without skipping FUSE
+        shell: bash
+        run: |
+          set -o pipefail
+          make test-integration | tee integration.log
+          if grep -q -- "--- SKIP:" integration.log; then
+            echo "Error: one or more integration tests were skipped on CI" >&2
+            exit 1
+          fi

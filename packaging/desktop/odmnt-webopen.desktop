@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Microsoft 365 Web (ODmount)
+Comment=Open OneDrive Office documents directly in Microsoft 365 on the web
+Exec=odmnt-webopen --app-mode %U
+Icon=odmnt
+Terminal=false
+Categories=Office;Network;
+MimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/msword;application/vnd.ms-excel;application/vnd.ms-powerpoint;application/vnd.ms-word.document.macroEnabled.12;application/vnd.ms-excel.sheet.macroEnabled.12;application/vnd.ms-powerpoint.presentation.macroEnabled.12;application/vnd.oasis.opendocument.text;application/vnd.oasis.opendocument.spreadsheet;application/vnd.oasis.opendocument.presentation;
