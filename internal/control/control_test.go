@@ -1431,3 +1431,72 @@ func TestHandlePruneRemoteValidationAndDryRun(t *testing.T) {
 		t.Fatalf("expected non-nil dry-run Summary event, got %+v", ev)
 	}
 }
+
+func TestHandleListEntriesLocalOnlyAndSuppressedReason(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := metadb.OpenSQLite(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cache, err := blobcache.NewManager(filepath.Join(tmp, "cache"), store, 10*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfs, err := pinfs.New(ctx, pinfs.Config{
+		Store:          store,
+		Cache:          cache,
+		Bootstrapped:   true,
+		Online:         false,
+		DefaultUID:     1000,
+		DefaultGID:     1000,
+		HasExplicitIDs: true,
+		SyncRootFiles:  false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pfs.Shutdown()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := cache.PutStream(ctx, "f-ign", bytes.NewReader([]byte("*.pyc\n")), 6, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertEntries(ctx, []metadb.Entry{
+		{ItemID: "f-ign", Path: ".odignore", Name: ".odignore", Size: 6, ModTime: now, SyncState: metadb.SyncClean},
+		{ItemID: "f-pyc", Path: "a.pyc", Name: "a.pyc", Size: 10, ModTime: now, SyncState: metadb.SyncClean},
+		{ItemID: "f-root", Path: "secret.txt", Name: "secret.txt", Size: 12, ModTime: now, SyncState: metadb.SyncClean, PermOwner: "root", PermUpdatedNs: now.UnixNano()},
+		{ItemID: "f-normal", Path: "notes.txt", Name: "notes.txt", Size: 8, ModTime: now, SyncState: metadb.SyncClean},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pfs.ReloadIgnoreCache(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Config{Version: "test", PinFS: pfs}, nil)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/entries?path=", nil)
+	srv.UnixHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var entries []ipc.EntryStatus
+	if err := json.NewDecoder(rec.Body).Decode(&entries); err != nil {
+		t.Fatal(err)
+	}
+	byName := make(map[string]ipc.EntryStatus, len(entries))
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+	if e := byName["a.pyc"]; !e.LocalOnly || e.SuppressedReason != "ignored" {
+		t.Fatalf("expected a.pyc local_only=true reason=ignored, got %+v", e)
+	}
+	if e := byName["secret.txt"]; !e.LocalOnly || e.SuppressedReason != "root" {
+		t.Fatalf("expected secret.txt local_only=true reason=root, got %+v", e)
+	}
+	if e := byName["notes.txt"]; e.LocalOnly || e.SuppressedReason != "" {
+		t.Fatalf("expected notes.txt synced (local_only=false), got %+v", e)
+	}
+}

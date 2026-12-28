@@ -52,6 +52,7 @@ This file defines the architectural invariants, coding standards, and testing ru
 - `internal/webui/` – Embedded minimal browser GUI (`embed.FS`, static HTML/JS/CSS).
 - `packaging/systemd/` – `systemd --user` service unit (`odmntd.service`).
 - `packaging/desktop/` – XDG `.desktop` launcher (`odmnt-webopen.desktop`) for MS Office MIME types.
+- `packaging/filemanager/` – Shared Nemo/Nautilus/Caja Python extension (`odmnt_extension.py`), custom SVG emblems (`emblems/*.svg`), and Dolphin ServiceMenu (`odmnt-dolphin.desktop`).
 - `scripts/` – Interactive `curl | bash` installer (`install.sh`) and uninstaller (`uninstall.sh`).
 - `test/mockremote/` – Deterministic switchable (`SetOnline(bool)`) `fs.Fs` for offline/online integration tests.
 - `test/mockgraph/` – `httptest.Server` simulating Microsoft Graph `/delta` pagination, deletions, `410 Gone`, and `429 Retry-After`.

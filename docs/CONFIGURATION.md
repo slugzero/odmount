@@ -276,3 +276,10 @@ odmnt ui stop                          # Stop the local browser GUI immediately
 odmnt profile run --duration 30s       # Profile FUSE, SQLite & Go runtime into a local bundle
 odmnt-webopen ~/OneDrive/Doc.docx      # Open OneDrive Office file in Microsoft 365 Web (local fallback offline)
 ```
+
+### File manager overlays & context menu
+
+Run `make install-filemanager` to install:
+- Custom SVG emblems (`odmnt-pin`, `odmnt-pin-inherited`, `odmnt-pinned`, `odmnt-cached`, `odmnt-cloud`, `odmnt-syncing`, `odmnt-conflict`, `odmnt-local`) into `~/.local/share/icons/hicolor/scalable/emblems/`.
+- A shared Python extension (`packaging/filemanager/odmnt_extension.py`) into `~/.local/share/{nemo,nautilus,caja}-python/extensions/` for each detected file manager (requires `python-nemo` / `python3-nautilus` / `python-caja`). Shows one mutually exclusive sync emblem per file and an `ODmount` context submenu (Pin, Unpin, Free up space, Open in OneDrive Web, Sync now, or a disabled `Local only` notice for `.odignore`, `root`-owned, and local-only entries).
+- A Dolphin ServiceMenu (`packaging/filemanager/odmnt-dolphin.desktop`) into `~/.local/share/kio/servicemenus/` when `dolphin` is installed (context menu actions via `odmnt`).

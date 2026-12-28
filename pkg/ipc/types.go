@@ -88,17 +88,19 @@ type StatusResponse struct {
 
 // EntryStatus describes a single file or directory in GET /v1/entries.
 type EntryStatus struct {
-	ItemID          string         `json:"item_id"`
-	Path            string         `json:"path"`
-	Name            string         `json:"name"`
-	IsDir           bool           `json:"is_dir"`
-	Size            int64          `json:"size"`
-	UploadedBytes   int64          `json:"uploaded_bytes,omitempty"`
-	DownloadedBytes int64          `json:"downloaded_bytes,omitempty"`
-	ModTime         time.Time      `json:"mod_time"`
-	Pin             PinMode        `json:"pin"`
-	Hydration       HydrationState `json:"hydration"`
-	Conflict        bool           `json:"conflict,omitempty"`
+	ItemID           string         `json:"item_id"`
+	Path             string         `json:"path"`
+	Name             string         `json:"name"`
+	IsDir            bool           `json:"is_dir"`
+	Size             int64          `json:"size"`
+	UploadedBytes    int64          `json:"uploaded_bytes,omitempty"`
+	DownloadedBytes  int64          `json:"downloaded_bytes,omitempty"`
+	ModTime          time.Time      `json:"mod_time"`
+	Pin              PinMode        `json:"pin"`
+	Hydration        HydrationState `json:"hydration"`
+	Conflict         bool           `json:"conflict,omitempty"`
+	LocalOnly        bool           `json:"local_only,omitempty"`
+	SuppressedReason string         `json:"suppressed_reason,omitempty"` // "ignored", "root", or "local"
 }
 
 // PathRequest is sent to POST /v1/pins, DELETE /v1/pins, and POST /v1/cache/evict.

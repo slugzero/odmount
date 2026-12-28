@@ -1,0 +1,26 @@
+[Desktop Entry]
+Type=Service
+MimeType=application/octet-stream;inode/directory;
+Actions=odmntPin;odmntUnpin;odmntEvict;odmntSync;
+X-KDE-Submenu=ODmount
+X-KDE-Priority=TopLevel
+
+[Desktop Action odmntPin]
+Name=Pin (keep offline)
+Icon=odmnt-pinned
+Exec=odmnt pin %f
+
+[Desktop Action odmntUnpin]
+Name=Unpin
+Icon=odmnt-cloud
+Exec=odmnt unpin %f
+
+[Desktop Action odmntEvict]
+Name=Free up space (Evict)
+Icon=odmnt-cloud
+Exec=odmnt evict %f
+
+[Desktop Action odmntSync]
+Name=Sync now
+Icon=odmnt-syncing
+Exec=odmnt sync

@@ -445,6 +445,39 @@ if prompt_yn "Install desktop entry for opening Office files in Microsoft 365 We
     fi
 fi
 
+# --- Optional file manager sync emblems & context menu ---
+if prompt_yn "Install file manager sync emblems & context menu (Nemo/Nautilus/Caja/Dolphin)?" "n"; then
+    FM_SRC=""
+    if [[ -n "$EXTRACTED_DIR" && -d "${EXTRACTED_DIR}/filemanager" ]]; then
+        FM_SRC="${EXTRACTED_DIR}/filemanager"
+    elif [[ -n "$EXTRACTED_DIR" && -d "${EXTRACTED_DIR}/packaging/filemanager" ]]; then
+        FM_SRC="${EXTRACTED_DIR}/packaging/filemanager"
+    fi
+    if [[ -n "$FM_SRC" ]]; then
+        EMBLEM_DIR="${DEFAULT_DATA_DIR}/icons/hicolor/scalable/emblems"
+        mkdir -p "$EMBLEM_DIR"
+        install -m 0644 "${FM_SRC}/emblems/"*.svg "$EMBLEM_DIR/"
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -t "${DEFAULT_DATA_DIR}/icons/hicolor" || true
+        fi
+        for fm in nemo nautilus caja; do
+            if command -v "$fm" >/dev/null 2>&1; then
+                EXT_DIR="${DEFAULT_DATA_DIR}/${fm}-python/extensions"
+                mkdir -p "$EXT_DIR"
+                install -m 0644 "${FM_SRC}/odmnt_extension.py" "${EXT_DIR}/odmnt_extension.py"
+                echo "Installed ${fm} extension to ${EXT_DIR}/odmnt_extension.py"
+            fi
+        done
+        if command -v dolphin >/dev/null 2>&1; then
+            KIO_DIR="${DEFAULT_DATA_DIR}/kio/servicemenus"
+            mkdir -p "$KIO_DIR"
+            install -m 0644 "${FM_SRC}/odmnt-dolphin.desktop" "${KIO_DIR}/odmnt-dolphin.desktop"
+            echo "Installed Dolphin ServiceMenu to ${KIO_DIR}/odmnt-dolphin.desktop"
+        fi
+        echo "Note: restart your file manager (e.g. nemo -q) to load the extension."
+    fi
+fi
+
 echo ""
 echo "=== Installation Complete ==="
 echo "  Binaries:   ${BIN_DIR}/{odmntd,odmnt,odmnt-webopen}"

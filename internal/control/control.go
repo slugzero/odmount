@@ -827,7 +827,19 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
 		}
 		pinMode := s.resolvePinMode(ctx, e.Path)
 		pathKey := e.Path
-		localSuppressed := s.cfg.PinFS.IsUploadSuppressed(e)
+		localOnly := false
+		suppressedReason := ""
+		if pinfs.IsLocalOnlyPath(e.Path) || pinfs.IsLocalEntry(e) || e.Kind() == metadb.KindSocket {
+			localOnly = true
+			suppressedReason = "local"
+		} else if s.cfg.PinFS.IsIgnoredEntry(e) {
+			localOnly = true
+			suppressedReason = "ignored"
+		} else if s.cfg.PinFS.IsBlockedRootEntry(e) {
+			localOnly = true
+			suppressedReason = "root"
+		}
+		localSuppressed := suppressedReason == "ignored" || suppressedReason == "root"
 
 		hydration := ipc.StateHollow
 		var uploadedBytes int64
@@ -858,17 +870,19 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request) {
 
 		seenPaths[pathKey] = len(out)
 		out = append(out, ipc.EntryStatus{
-			ItemID:          e.ItemID,
-			Path:            e.Path,
-			Name:            e.Name,
-			IsDir:           e.IsDir,
-			Size:            e.Size,
-			UploadedBytes:   uploadedBytes,
-			DownloadedBytes: downloadedBytes,
-			ModTime:         e.ModTime,
-			Pin:             pinMode,
-			Hydration:       hydration,
-			Conflict:        conflictPaths[pathKey],
+			ItemID:           e.ItemID,
+			Path:             e.Path,
+			Name:             e.Name,
+			IsDir:            e.IsDir,
+			Size:             e.Size,
+			UploadedBytes:    uploadedBytes,
+			DownloadedBytes:  downloadedBytes,
+			ModTime:          e.ModTime,
+			Pin:              pinMode,
+			Hydration:        hydration,
+			Conflict:         conflictPaths[pathKey],
+			LocalOnly:        localOnly,
+			SuppressedReason: suppressedReason,
 		})
 	}
 
@@ -963,7 +977,14 @@ func (s *Server) handleRemovePin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.cfg.PinFS.InvalidatePendingPinCount()
-	_, _ = s.cfg.PinFS.Cache().EnforceQuota(r.Context())
+	bgCtx := s.getRunCtx()
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		if freed, err := s.cfg.PinFS.Cache().EnforceQuota(bgCtx); err == nil && freed > 0 {
+			s.NotifyStateChanged()
+		}
+	}()
 	s.NotifyStateChanged()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "unpinned", "path": relPath})
 }

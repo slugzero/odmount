@@ -267,6 +267,31 @@ if [[ -f "$NEMO_ACTION_FILE" ]]; then
     rm -f "$NEMO_ACTION_FILE"
     echo "Removed ${NEMO_ACTION_FILE}."
 fi
+for fm in nemo nautilus caja; do
+    fm_ext="${DEFAULT_DATA_DIR}/${fm}-python/extensions/odmnt_extension.py"
+    if [[ -f "$fm_ext" ]]; then
+        rm -f "$fm_ext"
+        echo "Removed ${fm_ext}."
+    fi
+done
+DOLPHIN_MENU="${DEFAULT_DATA_DIR}/kio/servicemenus/odmnt-dolphin.desktop"
+if [[ -f "$DOLPHIN_MENU" ]]; then
+    rm -f "$DOLPHIN_MENU"
+    echo "Removed ${DOLPHIN_MENU}."
+fi
+EMBLEM_REMOVED=0
+for svg in "${DEFAULT_DATA_DIR}/icons/hicolor/scalable/emblems/"odmnt-*.svg; do
+    if [[ -f "$svg" ]]; then
+        rm -f "$svg"
+        EMBLEM_REMOVED=1
+    fi
+done
+if [[ "$EMBLEM_REMOVED" -eq 1 ]]; then
+    echo "Removed ODmount emblem icons from ${DEFAULT_DATA_DIR}/icons/hicolor/scalable/emblems/."
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "${DEFAULT_DATA_DIR}/icons/hicolor" || true
+    fi
+fi
 
 # 6. Optional data cleanup (safe defaults: keep everything).
 if [[ -d "$CACHE_DIR" ]]; then

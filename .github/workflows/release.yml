@@ -72,6 +72,7 @@ jobs:
             cp internal/webui/static/icon.png "$STAGE/"
             cp README.md "$STAGE/"
             cp docs/odignore.example "$STAGE/"
+            cp -r packaging/filemanager "$STAGE/"
             tar -C dist -czf "dist/odmount-${TAG}-linux-${ARCH}.tar.gz" "odmount-${TAG}-linux-${ARCH}"
             rm -rf "$STAGE"
           done

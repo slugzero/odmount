@@ -25,6 +25,7 @@ Built with a **Zero-Fork, Zero-CGo** architecture in Go on top of [`go-fuse/v2`]
   - **Pinned** files and folders are proactively downloaded in the background, kept up to date via OneDrive `/delta`, and strictly protected from cache eviction.
 - **Full Export / Emergency Dump (`odmnt dump`):** Reconstructs a clean, human-readable backup directory at any time — copying locally cached blobs at NVMe speed and optionally working `--offline-only`.
 - **Decoupled CLI & Minimal Browser GUI:** Headless `odmntd` daemon (`systemd --user`) controlled via Unix socket by `odmnt` and an embedded localhost Web UI.
+- **File Manager Integration (Optional):** Shared Python extension (`Nemo`, `Nautilus`, `Caja`) with custom sync emblems (pinned, cached, cloud, syncing, conflict, local-only) and context menu actions, plus a Dolphin ServiceMenu (`make install-filemanager`).
 
 ---
 
