@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -2500,6 +2501,244 @@ func (s *SQLiteStore) RenameEntry(ctx context.Context, itemID, newParentID, newP
 	return updated, nil
 }
 
+// RenameEntryAtomic atomically replaces any existing entry at newPath, records a
+// remote deletion tombstone for the displaced entry (when applicable), and moves
+// itemID to newPath in a single SQLite transaction so concurrent readers never
+// observe an ENOENT gap. The moved entry receives a generation strictly greater
+// than the displaced tombstone's generation.
+func (s *SQLiteStore) RenameEntryAtomic(ctx context.Context, itemID, newParentID, newPath string, suppressDisplacedTombstone bool) (*Entry, *Entry, bool, error) {
+	s.tombMutationMu.Lock()
+	defer s.tombMutationMu.Unlock()
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		oldPath       string
+		oldRemotePath string
+		isDir         int
+		syncState     string
+		origPath      string
+		oldPermOwner  string
+	)
+	err = tx.StmtContext(ctx, s.stmtWriteRenameSelect).QueryRowContext(ctx, itemID).Scan(&oldPath, &oldRemotePath, &isDir, &syncState, &origPath, &oldPermOwner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if oldRemotePath == "" {
+		oldRemotePath = oldPath
+	}
+
+	newCanonical := NormalizePath(newPath)
+	parentDir, newName := SplitParentAndName(newCanonical)
+	dirPath := parentDir
+	if newCanonical == "" {
+		dirPath = rootParentSentinel
+		newName = ""
+	}
+
+	var disp *Entry
+	dEntry, dErr := scanEntry(tx.QueryRowContext(ctx, `SELECT `+entrySelectCols+` FROM entries WHERE path = ? AND item_id != ?`, newCanonical, itemID))
+	if dErr == nil {
+		disp = dEntry
+	} else if !errors.Is(dErr, ErrNotFound) && !errors.Is(dErr, sql.ErrNoRows) {
+		return nil, nil, false, dErr
+	}
+	if disp != nil {
+		if isDir == 0 && disp.IsDir {
+			return nil, nil, false, syscall.EISDIR
+		}
+		if isDir == 1 && !disp.IsDir {
+			return nil, nil, false, syscall.ENOTDIR
+		}
+	}
+
+	var snap *incrementalStatsSnap
+	defer func() { s.releaseIncrementalStatsTx(snap) }()
+	var affectedIDs []string
+	if isDir == 0 {
+		affectedIDs = []string{itemID}
+		if disp != nil && !disp.IsDir {
+			affectedIDs = append(affectedIDs, disp.ItemID)
+		}
+		snap = s.beginIncrementalStatsTx(ctx, tx, affectedIDs...)
+	}
+
+	var (
+		addedTombs   []tombMirrorUpdate
+		tombCreated  bool
+		trashDeleted int64
+	)
+	if disp != nil {
+		shouldTomb := !suppressDisplacedTombstone &&
+			disp.SyncState != SyncDirtyNew &&
+			!strings.HasPrefix(disp.ItemID, "local:") &&
+			!strings.HasPrefix(disp.ItemID, "pending:")
+		if shouldTomb {
+			tRemote := disp.RemotePath
+			if tRemote == "" {
+				tRemote = disp.Path
+			}
+			tRemoteLower := strings.ToLower(tRemote)
+			var (
+				ancCovered bool
+				aErr       error
+			)
+			if covered, loaded := s.hasTombstoneAncestorInRAM(tRemoteLower, disp.ParentID); loaded {
+				ancCovered = covered
+			} else {
+				ancCovered, aErr = hasTombstoneAncestorTx(ctx, tx.QueryRowContext, tRemote, disp.ParentID)
+				if aErr != nil {
+					return nil, nil, false, aErr
+				}
+			}
+			if !ancCovered {
+				tIsDir := 0
+				if disp.IsDir {
+					tIsDir = 1
+				}
+				deleteGen := s.genCounter.Add(1)
+				nowNs := time.Now().UTC().UnixNano()
+				if _, err := tx.StmtContext(ctx, s.stmtWriteInsertTombstone).ExecContext(ctx, disp.ItemID, disp.ParentID, tRemote, tRemoteLower, tIsDir, deleteGen, nowNs); err != nil {
+					return nil, nil, false, err
+				}
+				addedTombs = append(addedTombs, tombMirrorUpdate{
+					id: disp.ItemID,
+					entry: tombMirrorEntry{
+						pathLower: tRemoteLower,
+						isDir:     disp.IsDir,
+						gen:       deleteGen,
+					},
+				})
+				tombCreated = true
+			}
+		}
+		if !s.remoteTrashLoaded.Load() || s.remoteTrashCount.Load() > 0 {
+			tRes, err := tx.StmtContext(ctx, s.stmtWriteDeleteRemoteTrashLocal).ExecContext(ctx, disp.ItemID)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			trashDeleted, _ = tRes.RowsAffected()
+		}
+		if _, err := tx.StmtContext(ctx, s.stmtWriteDeleteEntryByID).ExecContext(ctx, disp.ItemID); err != nil {
+			return nil, nil, false, err
+		}
+	}
+
+	newRemotePath, rErr := s.resolveRemotePathTx(ctx, tx, itemID, newCanonical, isDir == 1, "", true)
+	if rErr != nil {
+		return nil, nil, false, rErr
+	}
+	newRemoteLower := strings.ToLower(newRemotePath)
+
+	curSync := NormalizeSyncState(SyncState(syncState))
+	newSync := curSync
+	if curSync == SyncClean {
+		newSync = SyncDirtyMeta
+	}
+	newOrig := NormalizePath(origPath)
+	if newOrig == "" && curSync != SyncDirtyNew {
+		newOrig = oldRemotePath
+	}
+
+	cascaded := 0
+	var (
+		childIDs       []string
+		childPaths     []string
+		childSymlinked bool
+	)
+	if isDir == 1 && oldPath != "" && oldPath != newCanonical {
+		var cErr error
+		cascaded, childIDs, childPaths, childSymlinked, cErr = s.cascadeDirRenameTx(ctx, tx, oldPath, newCanonical, oldRemotePath, newRemotePath, newSync != SyncClean)
+		if cErr != nil {
+			return nil, nil, false, cErr
+		}
+	}
+
+	// Strictly greater than deleteGen so barrier checks see this replacement as newer than the displaced tombstone.
+	gen := s.genCounter.Add(1)
+	if _, err := tx.StmtContext(ctx, s.stmtWriteRenameUpdate).ExecContext(ctx, newParentID, newCanonical, dirPath, newRemotePath, newRemoteLower, newName, string(newSync), newOrig, strings.ToLower(newOrig), gen, itemID); err != nil {
+		return nil, nil, false, err
+	}
+
+	updated, err := scanEntry(tx.StmtContext(ctx, s.stmtWriteSelectEntryFull).QueryRowContext(ctx, itemID))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	s.commitMu.Lock()
+	if err := tx.Commit(); err != nil {
+		s.commitMu.Unlock()
+		return nil, nil, false, err
+	}
+	if newOrig != "" || cascaded > 0 {
+		s.markOrigMovesNonZeroLocked()
+	}
+	if isDir == 0 {
+		s.commitIncrementalStats(snap)
+		s.evictReadCache(affectedIDs, []string{oldPath, newCanonical})
+		s.commitMu.Unlock()
+		if strings.HasSuffix(oldPath, rclonelinkSuffix) || strings.HasSuffix(newCanonical, rclonelinkSuffix) {
+			s.refreshSymlinkPaths()
+		}
+	} else if cascaded == 0 {
+		dispOwnerChanged := disp != nil && strings.TrimSpace(disp.PermOwner) != ""
+		ownerChanged := strings.TrimSpace(oldPermOwner) != "" || dispOwnerChanged
+		if ownerChanged {
+			s.invalidateStatsCache()
+		}
+		evictIDs := []string{itemID}
+		if disp != nil && disp.ItemID != "" {
+			evictIDs = append(evictIDs, disp.ItemID)
+		}
+		s.evictReadCache(evictIDs, []string{oldPath, newCanonical})
+		s.commitMu.Unlock()
+		if ownerChanged {
+			_, _ = s.refreshOwnerOverrides(ctx)
+		}
+	} else if cascaded <= maxSubtreeEvictChildren && (disp == nil || !disp.IsDir) {
+		s.invalidateStatsCache()
+		evictIDs := make([]string, 0, 2+len(childIDs))
+		evictIDs = append(evictIDs, itemID)
+		if disp != nil && disp.ItemID != "" {
+			evictIDs = append(evictIDs, disp.ItemID)
+		}
+		evictIDs = append(evictIDs, childIDs...)
+		evictPaths := make([]string, 0, 2+len(childPaths))
+		evictPaths = append(evictPaths, oldPath, newCanonical)
+		evictPaths = append(evictPaths, childPaths...)
+		s.evictReadCache(evictIDs, evictPaths)
+		s.commitMu.Unlock()
+		dispOwnerChanged := disp != nil && strings.TrimSpace(disp.PermOwner) != ""
+		if s.hasAnyOwnerOverridesLoaded() || strings.TrimSpace(oldPermOwner) != "" || dispOwnerChanged {
+			_, _ = s.refreshOwnerOverrides(ctx)
+		}
+		if childSymlinked {
+			s.refreshSymlinkPaths()
+		}
+	} else {
+		s.invalidateStatsCache()
+		s.invalidateReadCacheAll()
+		s.commitMu.Unlock()
+		if s.hasRootOwnerLoaded() {
+			_, _ = s.refreshOwnerOverrides(ctx)
+		}
+		s.refreshSymlinkPaths()
+	}
+	if trashDeleted > 0 {
+		s.refreshRemoteTrashCount()
+	}
+	if len(addedTombs) > 0 {
+		s.upsertTombstoneMirrorEntriesLocked(addedTombs)
+	}
+	return updated, disp, tombCreated, nil
+}
+
 // MarkEntrySyncedClean atomically marks itemID clean (or dirty_meta when mod_time_ns
 // changed relative to expectedModTime) only if generation (and optional expectedSyncState)
 // still match the snapshot observed before the remote operation completed.
@@ -3803,6 +4042,29 @@ func hasTombstoneAncestorTx(ctx context.Context, qRow queryRowFn, remotePath str
 		return false, nil
 	}
 	return false, err
+}
+
+// HasPendingTombstoneForID reports whether itemID has a pending local tombstone
+// awaiting remote deletion.
+func (s *SQLiteStore) HasPendingTombstoneForID(ctx context.Context, itemID string) (bool, error) {
+	if itemID == "" || s.hasNoTombstones() {
+		return false, nil
+	}
+	if s.tombstonesLoaded.Load() {
+		s.tombstoneMu.RLock()
+		_, ok := s.tombByID[itemID]
+		s.tombstoneMu.RUnlock()
+		return ok, nil
+	}
+	var exists int
+	err := s.readDB.QueryRowContext(ctx, `SELECT 1 FROM tombstones WHERE item_id = ? LIMIT 1`, itemID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // CheckTombstoneBarrier checks whether entryPath / parentID is affected by any pending

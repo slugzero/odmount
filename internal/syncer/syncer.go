@@ -1178,6 +1178,11 @@ func (s *Syncer) runDeltaCycle(ctx context.Context, fetcher DeltaFetcher) error 
 			}
 
 			isDir := item.GetFolder() != nil
+			// Skip live delta updates for items with a pending local tombstone (e.g. displaced by
+			// os.replace) so they cannot resurrect or trigger a false conflict against the replacement.
+			if tomb, tErr := store.HasPendingTombstoneForID(ctx, id); tErr == nil && tomb {
+				continue
+			}
 			var qxh string
 			if !isDir {
 				if fileFacet := item.GetFile(); fileFacet != nil && fileFacet.Hashes.QuickXorHash != "" {

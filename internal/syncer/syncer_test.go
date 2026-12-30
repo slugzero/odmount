@@ -2500,3 +2500,127 @@ func TestSyncOnceHydratesRemoteOdignoreBeforePinHydration(t *testing.T) {
 		t.Fatal("expected Pinned/keep.py hydrated during HydratePinned")
 	}
 }
+
+func TestDeltaSkipsTombstonedRemoteItemNoFalseConflict(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	store, err := metadb.OpenSQLite(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cache, err := blobcache.NewManager(filepath.Join(tmp, "cache"), store, 10*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pfs, err := pinfs.New(ctx, pinfs.Config{
+		Name:   "od-tomb-delta",
+		Store:  store,
+		Cache:  cache,
+		Online: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pfs.Shutdown)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	oldContent := []byte(`{"n": 0}` + "\n")
+	newContent := []byte(`{"n": 1}` + "\n")
+	oldHash, _, _ := blobcache.ComputeQuickXorHash(bytes.NewReader(oldContent))
+	newHash, _, _ := blobcache.ComputeQuickXorHash(bytes.NewReader(newContent))
+
+	// Seed root + existing synced remote file catalog.json (id-old).
+	if err := store.UpsertEntries(ctx, []metadb.Entry{
+		{ItemID: "root-id", ParentID: "-", Path: "", RemotePath: "", Name: "", IsDir: true, ModTime: now, SyncState: metadb.SyncClean},
+		{ItemID: "id-old", ParentID: "root-id", Path: "catalog.json", RemotePath: "catalog.json", Name: "catalog.json", IsDir: false, Size: int64(len(oldContent)), ModTime: now, QuickXorHash: oldHash, RemoteHash: oldHash, RemoteSize: int64(len(oldContent)), SyncState: metadb.SyncClean},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create pending replacement temp file catalog.json.tmp (SyncDirtyNew).
+	if err := store.UpsertEntries(ctx, []metadb.Entry{
+		{ItemID: "pending:tmp-1", ParentID: "root-id", Path: "catalog.json.tmp", RemotePath: "catalog.json.tmp", Name: "catalog.json.tmp", IsDir: false, Size: int64(len(newContent)), ModTime: now, QuickXorHash: newHash, SyncState: metadb.SyncDirtyNew},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Atomically replace catalog.json with catalog.json.tmp -> tombstones id-old.
+	moved, displaced, tombCreated, err := store.RenameEntryAtomic(ctx, "pending:tmp-1", "root-id", "catalog.json", false)
+	if err != nil {
+		t.Fatalf("RenameEntryAtomic: %v", err)
+	}
+	if !tombCreated || displaced == nil || displaced.ItemID != "id-old" {
+		t.Fatalf("expected displaced id-old with tombstone, got displaced=%v tombCreated=%v", displaced, tombCreated)
+	}
+	if moved == nil || moved.Path != "catalog.json" || moved.ItemID != "pending:tmp-1" {
+		t.Fatalf("unexpected moved entry: %+v", moved)
+	}
+	if tomb, err := store.HasPendingTombstoneForID(ctx, "id-old"); err != nil || !tomb {
+		t.Fatalf("expected pending tombstone for id-old, got tomb=%v err=%v", tomb, err)
+	}
+
+	// Seed an existing delta_token so SyncOnce runs an incremental /delta poll (not a full resync).
+	if err := store.SetDeltaToken(ctx, "https://graph.local/delta?token=before-replace"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate /delta still returning the displaced remote id-old before its tombstone flushes.
+	remote := mockremote.New("od-tomb-delta", true)
+	sy := New(Config{
+		PinFS: pfs,
+		Connector: &staticConnector{conn: &RemoteConnection{
+			Upstream: remote,
+			Delta: &scriptedDeltaFetcher{
+				fn: func(_ string) (*api.DeltaResponse, error) {
+					return &api.DeltaResponse{
+						DeltaLink: "https://graph.local/delta?token=after-replace",
+						Value: []api.Item{
+							{ID: "root-id", Name: "root", Folder: &api.FolderFacet{}, LastModifiedDateTime: api.Timestamp(now)},
+							{
+								ID:                   "id-old",
+								Name:                 "catalog.json",
+								Size:                 int64(len(oldContent)),
+								File:                 &api.FileFacet{Hashes: api.HashesType{QuickXorHash: oldHash}},
+								LastModifiedDateTime: api.Timestamp(now),
+								ParentReference:      &api.ItemReference{ID: "root-id", Path: "/drives/drv/root:"},
+							},
+						},
+					}, nil
+				},
+			},
+		}},
+	})
+
+	if err := sy.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+
+	// catalog.json must still point to the replacement pending:tmp-1 with zero conflicts.
+	cur, err := store.GetByPath(ctx, "catalog.json")
+	if err != nil {
+		t.Fatalf("catalog.json missing after delta: %v", err)
+	}
+	if cur.ItemID != "pending:tmp-1" {
+		t.Fatalf("expected catalog.json to remain pending:tmp-1, got %s", cur.ItemID)
+	}
+	conflicts, err := store.ListConflicts(ctx)
+	if err != nil {
+		t.Fatalf("ListConflicts: %v", err)
+	}
+	if len(conflicts) != 0 {
+		t.Fatalf("expected 0 conflicts, got %+v", conflicts)
+	}
+	children, err := store.ListChildren(ctx, "")
+	if err != nil {
+		t.Fatalf("ListChildren: %v", err)
+	}
+	for _, ch := range children {
+		if strings.Contains(ch.Name, ".conflict-") {
+			t.Fatalf("unexpected conflict file in metadb: %s", ch.Name)
+		}
+	}
+}

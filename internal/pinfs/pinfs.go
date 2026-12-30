@@ -2336,6 +2336,17 @@ func (p *Fs) renameEntryResolvingRebind(ctx context.Context, itemID, newParentID
 	return moved, err
 }
 
+func (p *Fs) renameEntryAtomicResolvingRebind(ctx context.Context, itemID, newParentID, dstCanonical string, suppressDisplacedTombstone bool) (*metadb.Entry, *metadb.Entry, bool, error) {
+	curID := p.ResolveItemID(itemID)
+	moved, displaced, tombCreated, err := p.store.RenameEntryAtomic(ctx, curID, newParentID, dstCanonical, suppressDisplacedTombstone)
+	if errors.Is(err, metadb.ErrNotFound) {
+		if nextID := p.ResolveItemID(itemID); nextID != curID {
+			return p.store.RenameEntryAtomic(ctx, nextID, newParentID, dstCanonical, suppressDisplacedTombstone)
+		}
+	}
+	return moved, displaced, tombCreated, err
+}
+
 // RenameEntryAsync renames or moves a file or directory subtree locally (both online
 // and offline) and queues server-side Move/DirMove in the background sync worker.
 func (p *Fs) RenameEntryAsync(ctx context.Context, srcPath, dstPath string) (*metadb.Entry, error) {
@@ -2421,14 +2432,16 @@ func (p *Fs) RenameEntryAsync(ctx context.Context, srcPath, dstPath string) (*me
 	// so it cannot race and rebind mid-rename.
 	p.CancelUploadsUnder(srcEntry.ItemID, srcCanonical)
 
-	// POSIX rename over an existing file atomically replaces the target.
+	// POSIX rename over an existing file atomically replaces the target in one SQLite
+	// transaction so concurrent readers never see an ENOENT gap.
+	var suppressDisplacedTombstone bool
 	if dstExisting, dErr := p.store.GetByPath(ctx, dstCanonical); dErr == nil && dstExisting.ItemID != srcEntry.ItemID {
 		if dstExisting.IsDir {
 			return nil, syscall.EISDIR
 		}
-		if err := p.RemoveEntryAsync(ctx, dstExisting.ItemID); err != nil {
-			return nil, err
-		}
+		p.CancelUploadsUnder(dstExisting.ItemID, dstExisting.Path)
+		p.clearDirtySchedule(dstExisting.ItemID)
+		suppressDisplacedTombstone = p.IsIgnoredEntry(*dstExisting)
 	}
 
 	p.ensureAncestorDirsInDB(ctx, dstCanonical)
@@ -2442,9 +2455,19 @@ func (p *Fs) RenameEntryAsync(ctx context.Context, srcPath, dstPath string) (*me
 		newParentID = rootEntry.ItemID
 	}
 
-	moved, rErr := p.renameEntryResolvingRebind(ctx, srcEntry.ItemID, newParentID, dstCanonical)
+	moved, displaced, tombCreated, rErr := p.renameEntryAtomicResolvingRebind(ctx, srcEntry.ItemID, newParentID, dstCanonical, suppressDisplacedTombstone)
 	if rErr != nil {
 		return nil, rErr
+	}
+	if displaced != nil {
+		p.clearDirtySchedule(displaced.ItemID)
+		_ = p.cache.RemoveBlob(ctx, displaced.ItemID)
+		if displaced.PermMode != 0 || displaced.PermOwner != "" || displaced.PermGroup != "" || displaced.PermUpdatedNs != 0 {
+			p.deletePermCachePath(displaced.Path)
+		}
+		if tombCreated {
+			p.bumpDeleteCoalesce()
+		}
 	}
 	srcEntry = moved
 	p.renamePermCacheFile(srcCanonical, dstCanonical, srcEntry)

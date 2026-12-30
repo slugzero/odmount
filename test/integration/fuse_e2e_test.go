@@ -13,9 +13,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/rclone/rclone/backend/onedrive/api"
 
 	"github.com/SlugZero/odmount/internal/blobcache"
 	"github.com/SlugZero/odmount/internal/control"
@@ -1137,4 +1141,198 @@ func TestFUSESpecialFilesFIFOAndLocalSocket(t *testing.T) {
 
 	_ = os.Remove(fifoPath)
 	_ = os.Remove(sockPath)
+}
+
+func TestFUSEAtomicReplaceUnderConcurrentReadsAndDelta(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	store, err := metadb.OpenSQLite(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cache, err := blobcache.NewManager(filepath.Join(tmp, "cache"), store, 50*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remote := mockremote.New("od-atomic-replace", true)
+	now := time.Now().UTC().Truncate(time.Second)
+	initial := []byte(`{"n": 0}` + "\n")
+	remote.SeedFile("test_atomic.json", initial, now)
+
+	pfs, err := pinfs.New(ctx, pinfs.Config{
+		Name:         "od-atomic-replace",
+		Store:        store,
+		Cache:        cache,
+		Upstream:     remote,
+		Online:       true,
+		Bootstrapped: true,
+		WriteBack:    10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pfs.Shutdown)
+
+	// Seed root and remote entry so initial target is backed by a synced remote item ID.
+	initHash, _, _ := blobcache.ComputeQuickXorHash(bytes.NewReader(initial))
+	if err := store.UpsertEntries(ctx, []metadb.Entry{
+		{ItemID: "root-id", ParentID: "-", Path: "", RemotePath: "", Name: "", IsDir: true, ModTime: now, SyncState: metadb.SyncClean},
+		{ItemID: "id-init", ParentID: "root-id", Path: "test_atomic.json", RemotePath: "test_atomic.json", Name: "test_atomic.json", IsDir: false, Size: int64(len(initial)), ModTime: now, QuickXorHash: initHash, RemoteHash: initHash, RemoteSize: int64(len(initial)), SyncState: metadb.SyncClean},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetDeltaToken(ctx, "https://graph.local/delta?token=init"); err != nil {
+		t.Fatal(err)
+	}
+
+	mntDir := filepath.Join(tmp, "mnt")
+	mounted, err := mount.Mount(ctx, pfs, mount.Options{
+		MountPoint: mntDir,
+		WriteBack:  10 * time.Millisecond,
+	})
+	skipIfFUSEUnavailable(t, err)
+	t.Cleanup(func() { _ = mounted.Unmount() })
+
+	// Warm initial read so cache is hydrated.
+	targetPath := filepath.Join(mntDir, "test_atomic.json")
+	if got, err := os.ReadFile(targetPath); err != nil || string(got) != string(initial) {
+		t.Fatalf("initial read failed: got=%q err=%v", got, err)
+	}
+
+	var stop atomic.Bool
+	var (
+		errMu       sync.Mutex
+		readErrors  []string
+		writeErrors []string
+		readsOK     atomic.Int64
+	)
+	var wg sync.WaitGroup
+
+	// Concurrent reader loop.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			data, rErr := os.ReadFile(targetPath)
+			if rErr != nil {
+				errMu.Lock()
+				readErrors = append(readErrors, rErr.Error())
+				errMu.Unlock()
+				continue
+			}
+			if !bytes.HasPrefix(data, []byte(`{"n": `)) {
+				errMu.Lock()
+				readErrors = append(readErrors, fmt.Sprintf("corrupt payload: %q", string(data)))
+				errMu.Unlock()
+				continue
+			}
+			readsOK.Add(1)
+		}
+	}()
+
+	// Concurrent writer loop doing write-temp + os.Rename (POSIX os.replace) 50 times.
+	const iterations = 50
+	for i := 1; i < iterations; i++ {
+		tmpPath := targetPath + ".tmp"
+		payload := []byte(fmt.Sprintf("{\"n\": %d}\n", i))
+		if wErr := os.WriteFile(tmpPath, payload, 0o644); wErr != nil {
+			errMu.Lock()
+			writeErrors = append(writeErrors, fmt.Sprintf("write %d: %v", i, wErr))
+			errMu.Unlock()
+			continue
+		}
+		if rErr := os.Rename(tmpPath, targetPath); rErr != nil {
+			errMu.Lock()
+			writeErrors = append(writeErrors, fmt.Sprintf("rename %d: %v", i, rErr))
+			errMu.Unlock()
+			continue
+		}
+		// Mid-test: simulate a /delta poll returning the displaced old remote ID.
+		if i == 10 {
+			sy := syncer.New(syncer.Config{
+				PinFS: pfs,
+				Connector: &fixedConnector{conn: &syncer.RemoteConnection{
+					Upstream: remote,
+					Delta: &testDeltaFetcher{
+						resp: &api.DeltaResponse{
+							DeltaLink: "https://graph.local/delta?token=mid",
+							Value: []api.Item{
+								{ID: "root-id", Name: "root", Folder: &api.FolderFacet{}, LastModifiedDateTime: api.Timestamp(now)},
+								{
+									ID:                   "id-init",
+									Name:                 "test_atomic.json",
+									Size:                 int64(len(initial)),
+									File:                 &api.FileFacet{Hashes: api.HashesType{QuickXorHash: initHash}},
+									LastModifiedDateTime: api.Timestamp(now),
+									ParentReference:      &api.ItemReference{ID: "root-id", Path: "/drives/drv/root:"},
+								},
+							},
+						},
+					},
+				}},
+			})
+			_ = sy.SyncOnce(ctx)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	if len(writeErrors) > 0 {
+		t.Fatalf("write errors (%d): %v", len(writeErrors), writeErrors[:min(10, len(writeErrors))])
+	}
+	if len(readErrors) > 0 {
+		t.Fatalf("read errors (%d): %v", len(readErrors), readErrors[:min(10, len(readErrors))])
+	}
+	if readsOK.Load() == 0 {
+		t.Fatal("expected at least one successful concurrent read")
+	}
+
+	// Verify no conflict files exist locally.
+	entries, err := os.ReadDir(mntDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".conflict-") {
+			t.Fatalf("unexpected conflict file: %s", e.Name())
+		}
+	}
+
+	wantFinal := fmt.Sprintf("{\"n\": %d}\n", iterations-1)
+	gotLocal, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatalf("final local read failed: %v", err)
+	}
+	if string(gotLocal) != wantFinal {
+		t.Fatalf("final local content mismatch: got %q, want %q", gotLocal, wantFinal)
+	}
+
+	if err := pfs.FlushPendingMutations(ctx); err != nil {
+		t.Fatalf("FlushPendingMutations: %v", err)
+	}
+	ro, err := remote.NewObject(ctx, "test_atomic.json")
+	if err != nil {
+		t.Fatalf("remote test_atomic.json missing: %v", err)
+	}
+	rc, err := ro.Open(ctx)
+	if err != nil {
+		t.Fatalf("remote Open: %v", err)
+	}
+	gotRemote, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(gotRemote) != wantFinal {
+		t.Fatalf("final remote content mismatch: got %q, want %q", gotRemote, wantFinal)
+	}
+}
+
+type testDeltaFetcher struct {
+	resp *api.DeltaResponse
+}
+
+func (f *testDeltaFetcher) FetchPage(_ context.Context, _ string) (*api.DeltaResponse, error) {
+	return f.resp, nil
 }

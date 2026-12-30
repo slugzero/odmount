@@ -2456,6 +2456,20 @@ func (s *rebindOnRenameStore) RenameEntry(ctx context.Context, itemID, newParent
 	return s.Store.RenameEntry(ctx, itemID, newParentID, newPath)
 }
 
+func (s *rebindOnRenameStore) RenameEntryAtomic(ctx context.Context, itemID, newParentID, newPath string, suppressDisplacedTombstone bool) (*metadb.Entry, *metadb.Entry, bool, error) {
+	if itemID == s.targetID && s.onRebind != nil {
+		triggered := false
+		s.once.Do(func() {
+			triggered = true
+			s.onRebind(itemID)
+		})
+		if triggered {
+			return nil, nil, false, metadb.ErrNotFound
+		}
+	}
+	return s.Store.RenameEntryAtomic(ctx, itemID, newParentID, newPath, suppressDisplacedTombstone)
+}
+
 func TestRenameEntryAsyncSurvivesConcurrentItemIDRebind(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -3698,5 +3712,145 @@ func TestPurgeRemoteDirTooManyResourcesFallback(t *testing.T) {
 	}
 	if _, err := remote.NewObject(ctx, "other/keep.txt"); err != nil {
 		t.Fatalf("expected other/keep.txt to remain untouched on non-threshold error, got %v", err)
+	}
+}
+
+type idOverrideObject struct {
+	fs.Object
+	id string
+}
+
+func (o *idOverrideObject) ID() string { return o.id }
+
+type rebindOnPutFs struct {
+	fs.Fs
+	remoteID string
+	once     sync.Once
+	afterPut func(ro fs.Object)
+}
+
+func (f *rebindOnPutFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	ro, err := f.Fs.Put(ctx, in, src, options...)
+	if err != nil {
+		return nil, err
+	}
+	wrapped := &idOverrideObject{Object: ro, id: f.remoteID}
+	f.once.Do(func() {
+		if f.afterPut != nil {
+			f.afterPut(wrapped)
+		}
+	})
+	return wrapped, nil
+}
+
+func TestUploadSurvivesConcurrentDeltaRebindDuringPut(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		notifyRebind bool
+	}{
+		{name: "with_notify", notifyRebind: true},
+		{name: "before_notify", notifyRebind: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+
+			store, err := metadb.OpenSQLite(filepath.Join(tmp, "meta.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+
+			cache, err := blobcache.NewManager(filepath.Join(tmp, "cache"), store, 50*1024*1024)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			remote := mockremote.New("od-rebind-put", true)
+			remoteID := "drive#remote-" + tc.name
+			var pfs *Fs
+			wrapped := &rebindOnPutFs{
+				Fs:       remote,
+				remoteID: remoteID,
+			}
+
+			pfs, err = New(ctx, Config{
+				Name:         "od-rebind-put",
+				Store:        store,
+				Cache:        cache,
+				Upstream:     wrapped,
+				Online:       true,
+				Bootstrapped: true,
+				WriteBack:    10 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(pfs.Shutdown)
+
+			now := time.Now().UTC().Truncate(time.Second)
+			payload := []byte("important pdf bytes for " + tc.name)
+			fh, created, _, err := pfs.CreateAndOpenLocalFD(ctx, "report.pdf", os.O_RDWR|os.O_CREATE|os.O_TRUNC, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pendingID := created.ItemID
+			if _, err := fh.Write(payload); err != nil {
+				_ = fh.Close()
+				t.Fatal(err)
+			}
+			_ = fh.Close()
+			pfs.OnWriterClosed(ctx, pendingID, int64(len(payload)), now)
+
+			wrapped.afterPut = func(_ fs.Object) {
+				// Simulate /delta seeing the just-uploaded file on OneDrive and rebinding
+				// pendingID -> remoteID (SyncClean) before Put() returns to handleFileUpload.
+				cur, gErr := store.GetByID(ctx, pendingID)
+				if gErr != nil {
+					t.Errorf("GetByID(pendingID) inside afterPut: %v", gErr)
+					return
+				}
+				rebound := *cur
+				rebound.ItemID = remoteID
+				rebound.SyncState = metadb.SyncClean
+				rebound.OrigPath = ""
+				rebound.Size = int64(len(payload))
+				rebound.RemoteSize = int64(len(payload))
+				if rErr := store.RebindItemID(ctx, pendingID, rebound); rErr != nil {
+					t.Errorf("RebindItemID inside afterPut: %v", rErr)
+					return
+				}
+				if tc.notifyRebind {
+					pfs.NotifyItemIDRebound(pendingID, remoteID)
+				}
+			}
+
+			if err := pfs.FlushPendingMutations(ctx); err != nil {
+				t.Fatalf("FlushPendingMutations: %v", err)
+			}
+
+			// The remote object must NOT have been deleted by ro.Remove.
+			ro, err := remote.NewObject(ctx, "report.pdf")
+			if err != nil {
+				t.Fatalf("expected report.pdf to remain on remote after concurrent delta rebind, got err=%v", err)
+			}
+			rc, err := ro.Open(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotBytes, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			if !bytes.Equal(gotBytes, payload) {
+				t.Fatalf("remote payload mismatch: got %q, want %q", gotBytes, payload)
+			}
+
+			entry, err := store.GetByPath(ctx, "report.pdf")
+			if err != nil {
+				t.Fatalf("GetByPath(report.pdf): %v", err)
+			}
+			if entry.ItemID != remoteID || entry.SyncState != metadb.SyncClean {
+				t.Fatalf("expected clean entry with ItemID=%s, got %+v", remoteID, entry)
+			}
+		})
 	}
 }

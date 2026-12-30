@@ -248,6 +248,7 @@ type Store interface {
 	MarkEntryDirtyContent(ctx context.Context, itemID string) error
 	RecordHydratedRemoteMeta(ctx context.Context, itemID string, size int64, quickXorHash string, markDirtyContent bool) (*Entry, error)
 	RenameEntry(ctx context.Context, itemID, newParentID, newPath string) (*Entry, error)
+	RenameEntryAtomic(ctx context.Context, itemID, newParentID, newPath string, suppressDisplacedTombstone bool) (moved *Entry, displaced *Entry, tombCreated bool, err error)
 	MarkEntrySyncedClean(ctx context.Context, itemID string, expectedGen int64, expectedSyncState SyncState, expectedModTime time.Time, size int64, quickXorHash string) (bool, error)
 	PromoteEntryToDirtyNew(ctx context.Context, itemID string, expectedGen int64) (bool, error)
 	DeleteByID(ctx context.Context, itemID string) error
@@ -266,6 +267,7 @@ type Store interface {
 	ListTombstones(ctx context.Context) ([]Tombstone, error)
 	DeleteTombstone(ctx context.Context, itemID string) error
 	HasTombstoneAncestor(ctx context.Context, remotePath string, parentID string) (bool, error)
+	HasPendingTombstoneForID(ctx context.Context, itemID string) (bool, error)
 	CheckTombstoneBarrier(ctx context.Context, entryPath string, parentID string, entryGeneration int64) (TombstoneBarrier, error)
 
 	// Sync conflict tracking

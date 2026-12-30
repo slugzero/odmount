@@ -232,6 +232,16 @@ func (w *profiledStore) RenameEntry(ctx context.Context, itemID, newParentID, ne
 	return v, err
 }
 
+func (w *profiledStore) RenameEntryAtomic(ctx context.Context, itemID, newParentID, newPath string, suppressDisplacedTombstone bool) (*Entry, *Entry, bool, error) {
+	if !w.prof.Enabled() {
+		return w.inner.RenameEntryAtomic(ctx, itemID, newParentID, newPath, suppressDisplacedTombstone)
+	}
+	start := time.Now()
+	moved, displaced, tombCreated, err := w.inner.RenameEntryAtomic(ctx, itemID, newParentID, newPath, suppressDisplacedTombstone)
+	w.record("RenameEntryAtomic", true, start, err)
+	return moved, displaced, tombCreated, err
+}
+
 func (w *profiledStore) MarkEntrySyncedClean(ctx context.Context, itemID string, expectedGen int64, expectedSyncState SyncState, expectedModTime time.Time, size int64, quickXorHash string) (bool, error) {
 	if !w.prof.Enabled() {
 		return w.inner.MarkEntrySyncedClean(ctx, itemID, expectedGen, expectedSyncState, expectedModTime, size, quickXorHash)
@@ -389,6 +399,16 @@ func (w *profiledStore) HasTombstoneAncestor(ctx context.Context, remotePath str
 	start := time.Now()
 	v, err := w.inner.HasTombstoneAncestor(ctx, remotePath, parentID)
 	w.record("HasTombstoneAncestor", false, start, err)
+	return v, err
+}
+
+func (w *profiledStore) HasPendingTombstoneForID(ctx context.Context, itemID string) (bool, error) {
+	if !w.prof.Enabled() {
+		return w.inner.HasPendingTombstoneForID(ctx, itemID)
+	}
+	start := time.Now()
+	v, err := w.inner.HasPendingTombstoneForID(ctx, itemID)
+	w.record("HasPendingTombstoneForID", false, start, err)
 	return v, err
 }
 

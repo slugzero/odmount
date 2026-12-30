@@ -1609,7 +1609,29 @@ func (p *Fs) streamFileToUpstream(
 		_ = p.deleteRemoteFileIfMatches(storeCtx, upstream, fresh.OrigPath, fresh.ItemID)
 	}
 
-	latest, lErr := p.store.GetByID(storeCtx, fresh.ItemID)
+	remoteMeta := dirEntryToMeta(storeCtx, ro)
+	newItemID := remoteMeta.ItemID
+	if strings.HasPrefix(newItemID, "path:") && !strings.HasPrefix(fresh.ItemID, blobcache.PendingItemPrefix) {
+		newItemID = fresh.ItemID
+	}
+
+	// Resolve any concurrent itemID rebind (e.g. /delta committing the same hash while Put
+	// was in flight) before deciding the local entry was deleted; otherwise we would call
+	// ro.Remove on the just-uploaded remote object.
+	curID := p.ResolveItemID(fresh.ItemID)
+	latest, lErr := p.store.GetByID(storeCtx, curID)
+	if errors.Is(lErr, metadb.ErrNotFound) {
+		if nextID := p.ResolveItemID(fresh.ItemID); nextID != curID {
+			curID = nextID
+			latest, lErr = p.store.GetByID(storeCtx, curID)
+		}
+	}
+	if errors.Is(lErr, metadb.ErrNotFound) && newItemID != "" && newItemID != curID && !strings.HasPrefix(newItemID, "path:") {
+		if rebound, rErr := p.store.GetByID(storeCtx, newItemID); rErr == nil && rebound != nil {
+			curID = newItemID
+			latest, lErr = rebound, nil
+		}
+	}
 	if errors.Is(lErr, metadb.ErrNotFound) || latest == nil || p.evalTombstoneBarrierWithFresh(storeCtx, latest) == metadb.TombstoneAbortedByNewerDelete {
 		_ = ro.Remove(storeCtx)
 		return nil
@@ -1618,14 +1640,10 @@ func (p *Fs) streamFileToUpstream(
 		return lErr
 	}
 	if latest.SyncState == metadb.SyncClean {
-		// Reconciled concurrently (e.g. /delta conflict fork); do not overwrite clean remote metadata.
+		// Reconciled concurrently (e.g. /delta rebind or conflict fork); do not overwrite clean remote metadata.
+		p.logger.Info("upload completed", "worker", workerID, "size_bytes", blobRec.DiskSize, "duration", time.Since(startedAt).Round(time.Millisecond))
+		p.logger.Debug("upload completed detail (already clean)", "worker", workerID, "path", latest.Path, "item_id", latest.ItemID)
 		return nil
-	}
-
-	remoteMeta := dirEntryToMeta(storeCtx, ro)
-	newItemID := remoteMeta.ItemID
-	if strings.HasPrefix(newItemID, "path:") && !strings.HasPrefix(fresh.ItemID, blobcache.PendingItemPrefix) {
-		newItemID = fresh.ItemID
 	}
 
 	if !latest.ModTime.Truncate(time.Second).Equal(fresh.ModTime.Truncate(time.Second)) {
@@ -1666,7 +1684,7 @@ func (p *Fs) streamFileToUpstream(
 		}
 	}
 
-	if err := p.rebindItemID(storeCtx, fresh.ItemID, committed); err != nil {
+	if err := p.rebindItemID(storeCtx, curID, committed); err != nil {
 		return err
 	}
 	if !stillDirty && !movedDuringUpload {
@@ -2271,6 +2289,14 @@ func (p *Fs) syncDirtyMetaFile(ctx context.Context, upstream fs.Fs, fresh metadb
 				dstMeta := dirEntryToMeta(ctx, existingDst)
 				isSameItem := fresh.ItemID != "" && dstMeta.ItemID == fresh.ItemID
 				if !isSameItem {
+					// If the remote file at targetRemote has a pending local tombstone (e.g. displaced
+					// by os.replace), wait for the tombstone purge instead of creating a false conflict.
+					if tomb, tErr := p.store.HasPendingTombstoneForID(ctx, dstMeta.ItemID); tErr == nil && tomb {
+						return false, errWaitingForTombstonePurge
+					}
+					if p.evalTombstoneBarrierWithFresh(ctx, &fresh) == metadb.TombstoneWaitForOlderPurge {
+						return false, errWaitingForTombstonePurge
+					}
 					// Destination holds a different remote file created since last /delta:
 					// preserve both by moving our file to a tracked conflict copy (M-5).
 					now := time.Now().UTC()

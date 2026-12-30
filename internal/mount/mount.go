@@ -1622,10 +1622,22 @@ func (n *odNode) open(ctx context.Context, flags uint32) (fusefs.FileHandle, uin
 			blob = b
 		}
 	}
-	if entry.ItemID != itemID {
-		n.setItemID(entry.ItemID)
+	// Check if this node was displaced (e.g. by os.replace) between Lookup and Open.
+	// Never mutate n's itemID when displaced so concurrent handles keep their own inode identity.
+	livePath := n.resolveLivePath()
+	displaced := false
+	if entry == nil || err != nil {
+		entry, err = n.root.pfs.Store().GetByPath(reqCtx, livePath)
+		if err != nil {
+			return nil, 0, toErrno(err)
+		}
+		if b, bErr := n.root.pfs.Store().GetBlob(reqCtx, entry.ItemID); bErr == nil {
+			blob = b
+		}
+		displaced = true
+	} else {
+		n.updateSnapshot(entry.Path, entry.Size, entry.ModTime)
 	}
-	n.updateSnapshot(entry.Path, entry.Size, entry.ModTime)
 
 	// Check if this is a giant unpinned read-only cloud file (> 256 MiB) that should stream via Range requests.
 	if n.root.pfs.ShouldStreamLargeUncachedWithBlob(reqCtx, *entry, blob, int(flags)) {
@@ -1639,31 +1651,63 @@ func (n *odNode) open(ctx context.Context, flags uint32) (fusefs.FileHandle, uin
 	if !writable {
 		cacheH, err := n.root.pfs.TryOpenCachedReadOnlyWithEntry(reqCtx, entry, blob)
 		if errors.Is(err, blobcache.ErrNotCached) {
-			return newLazyHydrateBlobHandle(n), fuse.FOPEN_KEEP_CACHE | fuse.FOPEN_NOFLUSH, 0
+			if blob != nil {
+				// The blob may have been removed concurrently by an os.replace of this path.
+				// Re-resolve the live entry at livePath once before falling back to lazy hydration.
+				if cur, gErr := n.root.pfs.Store().GetByPath(reqCtx, livePath); gErr == nil && cur != nil {
+					var curBlob *metadb.BlobRecord
+					if b, bErr := n.root.pfs.Store().GetBlob(reqCtx, cur.ItemID); bErr == nil {
+						curBlob = b
+					}
+					if cur.ItemID != entry.ItemID {
+						displaced = true
+					}
+					entry = cur
+					blob = curBlob
+					cacheH, err = n.root.pfs.TryOpenCachedReadOnlyWithEntry(reqCtx, entry, blob)
+				}
+			}
+			if errors.Is(err, blobcache.ErrNotCached) {
+				if pinfs.IsLocalEntry(*entry) || strings.HasPrefix(entry.ItemID, blobcache.PendingItemPrefix) {
+					return nil, 0, syscall.ENOENT
+				}
+				outFlags := uint32(fuse.FOPEN_NOFLUSH)
+				if !displaced {
+					outFlags |= fuse.FOPEN_KEEP_CACHE
+				}
+				return newLazyHydrateBlobHandle(n, entry.ItemID, entry.Path), outFlags, 0
+			}
 		}
 		if err != nil {
 			return nil, 0, toErrno(err)
 		}
-		return newLocalBlobHandle(n, cacheH), fuse.FOPEN_KEEP_CACHE | fuse.FOPEN_NOFLUSH, 0
+		outFlags := uint32(fuse.FOPEN_NOFLUSH)
+		if !displaced {
+			outFlags |= fuse.FOPEN_KEEP_CACHE
+		}
+		return newLocalBlobHandle(n, cacheH, entry.ItemID, entry.Path), outFlags, 0
 	}
 
 	cacheH, fresh, err := n.root.pfs.OpenLocalFDLazyWithEntry(reqCtx, entry, blob, int(flags))
 	if err != nil {
 		return nil, 0, toErrno(err)
 	}
-	if fresh != entry {
+	if !displaced && fresh != entry {
 		n.updateSnapshot(fresh.Path, fresh.Size, fresh.ModTime)
 	}
 
 	if cacheH.Writable() {
 		n.addOpenWriter()
 	}
-	fh := newLocalBlobHandle(n, cacheH)
+	fh := newLocalBlobHandle(n, cacheH, fresh.ItemID, fresh.Path)
 	if (flags & syscall.O_TRUNC) != 0 {
 		fh.didWrite.Store(true)
 		n.noteLocalTruncate(0)
 	}
-	openFlags := uint32(fuse.FOPEN_KEEP_CACHE)
+	openFlags := uint32(0)
+	if !displaced {
+		openFlags = fuse.FOPEN_KEEP_CACHE
+	}
 	if !cacheH.Writable() && (flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_TRUNC|syscall.O_APPEND)) == 0 {
 		openFlags |= fuse.FOPEN_NOFLUSH
 	}
@@ -1725,7 +1769,7 @@ func (n *odNode) create(ctx context.Context, name string, flags uint32, mode uin
 	child.fillAttrWithPath(&out.Attr, fresh.Path, fresh.Size, fresh.ModTime)
 
 	inode := child.ensureInode(ctx, n, fusefs.StableAttr{Mode: syscall.S_IFREG, Ino: child.ino})
-	fh := newLocalBlobHandle(child, cacheH)
+	fh := newLocalBlobHandle(child, cacheH, fresh.ItemID, fresh.Path)
 	return inode, fh, fuse.FOPEN_KEEP_CACHE, 0
 }
 
@@ -2082,12 +2126,14 @@ func (n *odNode) readlink(ctx context.Context) ([]byte, syscall.Errno) {
 // and delegates Read (splice), Write (pwrite), flock/OFD fcntl locks, fsync,
 // fallocate, and lseek directly to the host filesystem descriptor.
 type localBlobHandle struct {
-	node     *odNode
-	cacheH   *blobcache.ReadHandle
-	fdMu     sync.Mutex
-	lb       atomic.Pointer[fusefs.LoopbackFile]
-	writable bool
-	didWrite atomic.Bool
+	node       *odNode
+	cacheH     *blobcache.ReadHandle
+	openItemID string
+	openPath   string
+	fdMu       sync.Mutex
+	lb         atomic.Pointer[fusefs.LoopbackFile]
+	writable   bool
+	didWrite   atomic.Bool
 }
 
 var (
@@ -2106,11 +2152,13 @@ var (
 	_ fusefs.FileSetattrer = (*localBlobHandle)(nil)
 )
 
-func newLocalBlobHandle(node *odNode, cacheH *blobcache.ReadHandle) *localBlobHandle {
+func newLocalBlobHandle(node *odNode, cacheH *blobcache.ReadHandle, openItemID, openPath string) *localBlobHandle {
 	h := &localBlobHandle{
-		node:     node,
-		cacheH:   cacheH,
-		writable: cacheH.Writable(),
+		node:       node,
+		cacheH:     cacheH,
+		openItemID: openItemID,
+		openPath:   openPath,
+		writable:   cacheH.Writable(),
 	}
 	if cacheH.File != nil {
 		h.lb.Store(fusefs.NewLoopbackFileFromOS(cacheH.File))
@@ -2118,9 +2166,11 @@ func newLocalBlobHandle(node *odNode, cacheH *blobcache.ReadHandle) *localBlobHa
 	return h
 }
 
-func newLazyHydrateBlobHandle(node *odNode) *localBlobHandle {
+func newLazyHydrateBlobHandle(node *odNode, openItemID, openPath string) *localBlobHandle {
 	return &localBlobHandle{
-		node: node,
+		node:       node,
+		openItemID: openItemID,
+		openPath:   openPath,
 	}
 }
 
@@ -2135,12 +2185,21 @@ func (h *localBlobHandle) ensureLB(ctx context.Context) (*fusefs.LoopbackFile, s
 	}
 	if h.cacheH == nil {
 		reqCtx := h.node.root.requestCtx(ctx)
-		itemID := h.node.getItemID()
+		itemID := h.openItemID
+		if itemID == "" {
+			itemID = h.node.getItemID()
+		}
 		cacheH, fresh, err := h.node.root.pfs.OpenLocalFD(reqCtx, itemID, os.O_RDONLY)
+		if errors.Is(err, metadb.ErrNotFound) && h.openPath != "" {
+			if cur, gErr := h.node.root.pfs.Store().GetByPath(reqCtx, h.openPath); gErr == nil && cur != nil {
+				h.openItemID = cur.ItemID
+				cacheH, fresh, err = h.node.root.pfs.OpenLocalFD(reqCtx, cur.ItemID, os.O_RDONLY)
+			}
+		}
 		if err != nil {
 			return nil, toErrno(err)
 		}
-		if fresh != nil {
+		if fresh != nil && fresh.ItemID == h.node.getItemID() {
 			h.node.updateSnapshot(fresh.Path, fresh.Size, fresh.ModTime)
 		}
 		f := cacheH.File
