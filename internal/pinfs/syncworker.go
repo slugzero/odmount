@@ -1685,6 +1685,14 @@ func (p *Fs) streamFileToUpstream(
 	}
 
 	if err := p.rebindItemID(storeCtx, curID, committed); err != nil {
+		if errors.Is(err, metadb.ErrNotFound) {
+			// Displaced or deleted while finishing upload: remove the remote object only
+			// if nothing replaced fresh.Path; otherwise let the replacement upload overwrite it.
+			if _, pErr := p.store.GetByPath(storeCtx, fresh.Path); errors.Is(pErr, metadb.ErrNotFound) {
+				_ = ro.Remove(storeCtx)
+			}
+			return nil
+		}
 		return err
 	}
 	if !stillDirty && !movedDuringUpload {

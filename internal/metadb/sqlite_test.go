@@ -5018,3 +5018,48 @@ func TestPermModeSpecialKindRoundTrip(t *testing.T) {
 		t.Fatalf("expected KindFIFO in ListPermissionOverrides, got %+v err=%v", ovs, err)
 	}
 }
+
+func TestRebindItemIDRefusesToClobberReplacementWhenOldDeleted(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenSQLite(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := store.UpsertEntries(ctx, []Entry{
+		{ItemID: "pending:old", Path: "doc.txt", Name: "doc.txt", Size: 10, ModTime: now, SyncState: SyncDirtyNew},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate os.replace displacing pending:old with pending:new at doc.txt.
+	if err := store.DeleteByID(ctx, "pending:old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertEntries(ctx, []Entry{
+		{ItemID: "pending:new", Path: "doc.txt", Name: "doc.txt", Size: 20, ModTime: now.Add(time.Second), SyncState: SyncDirtyNew},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	err = store.RebindItemID(ctx, "pending:old", Entry{
+		ItemID:    "drive#old",
+		Path:      "doc.txt",
+		Name:      "doc.txt",
+		Size:      10,
+		ModTime:   now,
+		SyncState: SyncClean,
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound when oldItemID was deleted/displaced, got %v", err)
+	}
+
+	got, err := store.GetByPath(ctx, "doc.txt")
+	if err != nil {
+		t.Fatalf("GetByPath(doc.txt): %v", err)
+	}
+	if got.ItemID != "pending:new" || got.Size != 20 {
+		t.Fatalf("replacement entry was clobbered: got %+v", got)
+	}
+}

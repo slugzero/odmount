@@ -3352,6 +3352,12 @@ func (s *SQLiteStore) RebindItemID(ctx context.Context, oldItemID string, update
 		} else if !errors.Is(cErr, sql.ErrNoRows) {
 			return cErr
 		}
+		// If oldItemID was concurrently deleted/displaced (e.g. by os.replace) and
+		// updated.ItemID is not already rebound at targetPathLower, abort rather than
+		// resurrecting the stale row and clobbering the replacement.
+		if !hasOldRow && !(hasCollide && collidePath == targetPathLower) {
+			return ErrNotFound
+		}
 
 		if hasOldRow {
 			if oldPermUpd > updated.PermUpdatedNs {

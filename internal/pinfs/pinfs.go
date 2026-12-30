@@ -2461,7 +2461,11 @@ func (p *Fs) RenameEntryAsync(ctx context.Context, srcPath, dstPath string) (*me
 	}
 	if displaced != nil {
 		p.clearDirtySchedule(displaced.ItemID)
-		_ = p.cache.RemoveBlob(ctx, displaced.ItemID)
+		// Guard against removing a blob when the moved entry was already rebound onto
+		// the same ID (e.g. path-based IDs in mock remotes or fast /delta convergence).
+		if _, gErr := p.store.GetByID(ctx, displaced.ItemID); errors.Is(gErr, metadb.ErrNotFound) {
+			_ = p.cache.RemoveBlob(ctx, displaced.ItemID)
+		}
 		if displaced.PermMode != 0 || displaced.PermOwner != "" || displaced.PermGroup != "" || displaced.PermUpdatedNs != 0 {
 			p.deletePermCachePath(displaced.Path)
 		}

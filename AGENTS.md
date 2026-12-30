@@ -71,6 +71,7 @@ This file defines the architectural invariants, coding standards, and testing ru
   - `make bench-fuse` – Standardized real FUSE end-to-end benchmarks against `odmnt` and native filesystem (`test/integration/bench_fuse_test.go`).
 - Never sleep arbitrarily in tests when waiting for async hydration or delta sync; use deterministic channels, condition hooks, or bounded `require.Eventually` polling with short intervals.
 - Ensure every FUSE test registers `t.Cleanup(unmount)` so failed assertions never leave stale mounts behind.
+- **Never dismiss test flakiness:** treat any intermittent test failure as a potential real race or bug—reproduce it (e.g. with `-count=100`), investigate the root cause, and fix it rather than re-running until green.
 
 ---
 
