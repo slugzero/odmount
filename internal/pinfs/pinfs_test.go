@@ -4014,3 +4014,79 @@ func TestRapidOTruncOverwriteNoTruncatedUploadOrSelfConflict(t *testing.T) {
 		t.Fatalf("local content mismatch: got %q, want %q", gotLocal, v2)
 	}
 }
+
+func TestRenameEntryAsyncPreservesWriteBackForDirtyContent(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	store, err := metadb.OpenSQLite(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cache, err := blobcache.NewManager(filepath.Join(tmp, "cache"), store, 50*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remote := mockremote.New("od-rename-wb", true)
+	pfs, err := New(ctx, Config{
+		Name:         "od-rename-wb",
+		Store:        store,
+		Cache:        cache,
+		Upstream:     remote,
+		Online:       true,
+		Bootstrapped: true,
+		WriteBack:    2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pfs.Shutdown)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	fh, created, _, err := pfs.CreateAndOpenLocalFD(ctx, "tmp.json", os.O_RDWR|os.O_CREATE|os.O_TRUNC, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"ok": true}` + "\n")
+	if _, err := fh.Write(payload); err != nil {
+		_ = fh.Close()
+		t.Fatal(err)
+	}
+	_ = fh.Close()
+	pfs.OnWriterClosed(ctx, created.ItemID, int64(len(payload)), now)
+
+	// Renaming a dirty-new file (atomic save pattern) must preserve WriteBack settle delay.
+	before := time.Now()
+	moved, err := pfs.RenameEntryAsync(ctx, "tmp.json", "target.json")
+	if err != nil {
+		t.Fatalf("RenameEntryAsync(tmp->target): %v", err)
+	}
+	pfs.schedMu.Lock()
+	readyAt, hasDelay := pfs.dirtyReadyAt[moved.ItemID]
+	pfs.schedMu.Unlock()
+	if !hasDelay || readyAt.Before(before.Add(time.Second)) {
+		t.Fatalf("expected WriteBack delay preserved for %s rename, got hasDelay=%v readyAt=%v", moved.SyncState, hasDelay, readyAt)
+	}
+
+	if err := pfs.FlushPendingMutations(ctx); err != nil {
+		t.Fatalf("FlushPendingMutations: %v", err)
+	}
+	if _, err := remote.NewObject(ctx, "target.json"); err != nil {
+		t.Fatalf("expected target.json uploaded after flush: %v", err)
+	}
+
+	// Renaming a clean file (pure SyncDirtyMeta move) must schedule with delay=0.
+	moved2, err := pfs.RenameEntryAsync(ctx, "target.json", "moved.json")
+	if err != nil {
+		t.Fatalf("RenameEntryAsync(target->moved): %v", err)
+	}
+	pfs.schedMu.Lock()
+	readyAt2, hasDelay2 := pfs.dirtyReadyAt[moved2.ItemID]
+	pfs.schedMu.Unlock()
+	if hasDelay2 && !readyAt2.IsZero() {
+		t.Fatalf("expected zero delay for %s metadata move, got readyAt=%v", moved2.SyncState, readyAt2)
+	}
+}

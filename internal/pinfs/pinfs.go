@@ -2496,7 +2496,11 @@ func (p *Fs) RenameEntryAsync(ctx context.Context, srcPath, dstPath string) (*me
 			p.schedulePermFileSyncForDir(newParentDir)
 		}
 	}
-	p.scheduleDirtyEntry(*srcEntry, 0)
+	delay := time.Duration(0)
+	if srcEntry.SyncState == metadb.SyncDirtyNew || srcEntry.SyncState == metadb.SyncDirtyContent {
+		delay = p.getWriteBack()
+	}
+	p.scheduleDirtyEntry(*srcEntry, delay)
 	return srcEntry, nil
 }
 
