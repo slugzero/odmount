@@ -1621,27 +1621,18 @@ func (n *odNode) open(ctx context.Context, flags uint32) (fusefs.FileHandle, uin
 	if itemID != "" {
 		entry, blob, err = n.root.pfs.GetEntryWithBlobByID(reqCtx, itemID)
 	}
-	if entry == nil || err != nil {
-		livePath := n.resolveLivePath()
-		entry, err = n.root.pfs.Store().GetByPath(reqCtx, livePath)
-		if err != nil {
-			return nil, 0, toErrno(err)
-		}
-		if b, bErr := n.root.pfs.Store().GetBlob(reqCtx, entry.ItemID); bErr == nil {
-			blob = b
-		}
-	}
 	// Check if this node was displaced (e.g. by os.replace) between Lookup and Open.
 	// Never mutate n's itemID when displaced so concurrent handles keep their own inode identity.
 	livePath := n.resolveLivePath()
 	displaced := false
 	if entry == nil || err != nil {
-		entry, err = n.root.pfs.Store().GetByPath(reqCtx, livePath)
+		cur, gErr := n.root.pfs.Store().GetByPath(reqCtx, livePath)
+		if gErr != nil {
+			return nil, 0, toErrno(gErr)
+		}
+		entry, blob, err = n.root.pfs.GetEntryWithBlobByID(reqCtx, cur.ItemID)
 		if err != nil {
 			return nil, 0, toErrno(err)
-		}
-		if b, bErr := n.root.pfs.Store().GetBlob(reqCtx, entry.ItemID); bErr == nil {
-			blob = b
 		}
 		displaced = true
 	} else {
@@ -1659,21 +1650,34 @@ func (n *odNode) open(ctx context.Context, flags uint32) (fusefs.FileHandle, uin
 	writable := (flags & (syscall.O_WRONLY | syscall.O_RDWR | syscall.O_APPEND | syscall.O_TRUNC | syscall.O_CREAT)) != 0
 	if !writable {
 		cacheH, err := n.root.pfs.TryOpenCachedReadOnlyWithEntry(reqCtx, entry, blob)
-		if errors.Is(err, blobcache.ErrNotCached) {
-			if blob != nil {
-				// The blob may have been removed concurrently by an os.replace of this path.
-				// Re-resolve the live entry at livePath once before falling back to lazy hydration.
-				if cur, gErr := n.root.pfs.Store().GetByPath(reqCtx, livePath); gErr == nil && cur != nil {
-					var curBlob *metadb.BlobRecord
-					if b, bErr := n.root.pfs.Store().GetBlob(reqCtx, cur.ItemID); bErr == nil {
-						curBlob = b
-					}
-					if cur.ItemID != entry.ItemID {
-						displaced = true
-					}
-					entry = cur
-					blob = curBlob
-					cacheH, err = n.root.pfs.TryOpenCachedReadOnlyWithEntry(reqCtx, entry, blob)
+		if errors.Is(err, blobcache.ErrNotCached) || errors.Is(err, fs.ErrorObjectNotFound) {
+			for range 8 {
+				isLocalOrPending := pinfs.IsLocalEntry(*entry) || strings.HasPrefix(entry.ItemID, blobcache.PendingItemPrefix)
+				if blob == nil && !isLocalOrPending {
+					break
+				}
+				// The blob or itemID may have been displaced concurrently by an os.replace
+				// or rebind of this path; re-resolve atomically via GetEntryWithBlobByID.
+				cur, gErr := n.root.pfs.Store().GetByPath(reqCtx, livePath)
+				if gErr != nil || cur == nil {
+					break
+				}
+				curEntry, curBlob, jErr := n.root.pfs.GetEntryWithBlobByID(reqCtx, cur.ItemID)
+				if jErr != nil || curEntry == nil {
+					continue
+				}
+				curLocalOrPending := pinfs.IsLocalEntry(*curEntry) || strings.HasPrefix(curEntry.ItemID, blobcache.PendingItemPrefix)
+				if curEntry.ItemID == entry.ItemID && curBlob == nil && !curLocalOrPending {
+					break
+				}
+				if curEntry.ItemID != entry.ItemID {
+					displaced = true
+				}
+				entry = curEntry
+				blob = curBlob
+				cacheH, err = n.root.pfs.TryOpenCachedReadOnlyWithEntry(reqCtx, entry, blob)
+				if !errors.Is(err, blobcache.ErrNotCached) && !errors.Is(err, fs.ErrorObjectNotFound) {
+					break
 				}
 			}
 			if errors.Is(err, blobcache.ErrNotCached) {
