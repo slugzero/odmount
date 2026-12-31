@@ -1445,6 +1445,7 @@ type incrementalStatsSnap struct {
 	paths    []string
 	added    []idStatsBaseline
 	fullGen  uint64
+	cold     bool
 	released bool
 }
 
@@ -1513,8 +1514,11 @@ func (s *SQLiteStore) beginIncrementalStatsTx(ctx context.Context, tx *sql.Tx, i
 	)
 	s.statsCacheMu.Lock()
 	if !s.cacheStatsValid && !s.pendingPinValid {
+		// Track cold-cache writers as in-flight so a concurrent full scan cannot
+		// populate the cache right before commitIncrementalStats invalidates it.
+		s.inFlightStatsCount++
 		s.statsCacheMu.Unlock()
-		return nil
+		return &incrementalStatsSnap{cold: true}
 	}
 	fullGen := s.statsFullGen
 	if len(itemIDs) <= len(smallBuf) {
@@ -1646,6 +1650,18 @@ func (s *SQLiteStore) commitIncrementalStats(snap *incrementalStatsSnap) {
 		s.decrementInFlightStatsIDsLocked(snap.ids)
 	}
 	newGen := s.statsGen.Add(1)
+	if snap.cold {
+		if s.cacheStatsValid || s.pendingPinValid {
+			s.cacheStatsValid = false
+			s.pendingPinValid = false
+			clear(s.dirtyStatsBaseline)
+			s.dirtyStatsEpoch++
+			s.dirtyStatsCleanGen = 0
+			s.statsFullGen++
+		}
+		s.statsCacheMu.Unlock()
+		return
+	}
 	if s.cacheStatsValid || s.pendingPinValid {
 		if snap.fullGen != s.statsFullGen {
 			// A full scan or invalidation ran while this transaction was in flight;
