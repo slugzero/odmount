@@ -5,6 +5,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1335,4 +1336,127 @@ type testDeltaFetcher struct {
 
 func (f *testDeltaFetcher) FetchPage(_ context.Context, _ string) (*api.DeltaResponse, error) {
 	return f.resp, nil
+}
+
+func TestFUSERapidSequentialOTruncOverwritesNoSelfConflictOrTruncation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	store, err := metadb.OpenSQLite(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cache, err := blobcache.NewManager(filepath.Join(tmp, "cache"), store, 50*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remote := mockremote.New("od-rapid-fuse", true)
+	pfs, err := pinfs.New(ctx, pinfs.Config{
+		Name:         "od-rapid-fuse",
+		Store:        store,
+		Cache:        cache,
+		Upstream:     remote,
+		Online:       true,
+		Bootstrapped: true,
+		WriteBack:    10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pfs.Shutdown)
+
+	mntDir := filepath.Join(tmp, "mnt")
+	mounted, err := mount.Mount(ctx, pfs, mount.Options{
+		MountPoint: mntDir,
+		WriteBack:  10 * time.Millisecond,
+	})
+	skipIfFUSEUnavailable(t, err)
+	t.Cleanup(func() { _ = mounted.Unmount() })
+
+	targetPath := filepath.Join(mntDir, "test_rapid_overwrite.json")
+	items := make(map[string]map[string]any)
+	const steps = 25
+
+	for i := 1; i < steps; i++ {
+		items[fmt.Sprintf("key_%04d", i)] = map[string]any{
+			"index":   i,
+			"payload": strings.Repeat("x", 200),
+		}
+		raw, mErr := json.MarshalIndent(map[string]any{
+			"count": len(items),
+			"items": items,
+		}, "", "  ")
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		raw = append(raw, '\n')
+		if wErr := os.WriteFile(targetPath, raw, 0o644); wErr != nil {
+			t.Fatalf("step %d write failed: %v", i, wErr)
+		}
+
+		got, rErr := os.ReadFile(targetPath)
+		if rErr != nil {
+			t.Fatalf("step %d read failed: %v", i, rErr)
+		}
+		var parsed struct {
+			Count int `json:"count"`
+		}
+		if jErr := json.Unmarshal(got, &parsed); jErr != nil {
+			t.Fatalf("step %d invalid JSON (len=%d): %v", i, len(got), jErr)
+		}
+		if parsed.Count != i {
+			t.Fatalf("step %d stale count: got %d, want %d", i, parsed.Count, i)
+		}
+	}
+
+	if err := pfs.FlushPendingMutations(ctx); err != nil {
+		t.Fatalf("FlushPendingMutations: %v", err)
+	}
+
+	entries, err := os.ReadDir(mntDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".conflict-") {
+			t.Fatalf("unexpected self-conflict file: %s", e.Name())
+		}
+	}
+
+	gotLocal, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsedLocal struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(gotLocal, &parsedLocal); err != nil {
+		t.Fatalf("final local JSON invalid: %v", err)
+	}
+	if parsedLocal.Count != steps-1 {
+		t.Fatalf("final local count mismatch: got %d, want %d", parsedLocal.Count, steps-1)
+	}
+
+	ro, err := remote.NewObject(ctx, "test_rapid_overwrite.json")
+	if err != nil {
+		t.Fatalf("remote object missing: %v", err)
+	}
+	rc, err := ro.Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRemote, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	var parsedRemote struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(gotRemote, &parsedRemote); err != nil {
+		t.Fatalf("final remote JSON invalid: %v", err)
+	}
+	if parsedRemote.Count != steps-1 {
+		t.Fatalf("final remote count mismatch: got %d, want %d", parsedRemote.Count, steps-1)
+	}
 }

@@ -3854,3 +3854,163 @@ func TestUploadSurvivesConcurrentDeltaRebindDuringPut(t *testing.T) {
 		})
 	}
 }
+
+type slowFirstPutFs struct {
+	fs.Fs
+	calls    atomic.Int32
+	started  chan struct{}
+	release  chan struct{}
+	mu       sync.Mutex
+	putErrs  []error
+	putSizes []int
+}
+
+func (f *slowFirstPutFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	n := f.calls.Add(1)
+	if n == 1 {
+		close(f.started)
+		// Read first chunk slowly so the concurrent O_TRUNC cancels this upload.
+		buf := make([]byte, 16)
+		var out bytes.Buffer
+		if k, rErr := in.Read(buf); k > 0 {
+			out.Write(buf[:k])
+		} else if rErr != nil {
+			f.mu.Lock()
+			f.putErrs = append(f.putErrs, rErr)
+			f.mu.Unlock()
+			return nil, rErr
+		}
+		<-f.release
+		_, rErr := io.Copy(&out, in)
+		if rErr != nil {
+			f.mu.Lock()
+			f.putErrs = append(f.putErrs, rErr)
+			f.mu.Unlock()
+			return nil, rErr
+		}
+		f.mu.Lock()
+		f.putSizes = append(f.putSizes, out.Len())
+		f.mu.Unlock()
+		return f.Fs.Put(ctx, bytes.NewReader(out.Bytes()), src, options...)
+	}
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.putSizes = append(f.putSizes, len(data))
+	f.mu.Unlock()
+	return f.Fs.Put(ctx, bytes.NewReader(data), src, options...)
+}
+
+func TestRapidOTruncOverwriteNoTruncatedUploadOrSelfConflict(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	store, err := metadb.OpenSQLite(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cache, err := blobcache.NewManager(filepath.Join(tmp, "cache"), store, 50*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remote := mockremote.New("od-rapid-trunc", true)
+	wrapped := &slowFirstPutFs{
+		Fs:      remote,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	pfs, err := New(ctx, Config{
+		Name:         "od-rapid-trunc",
+		Store:        store,
+		Cache:        cache,
+		Upstream:     wrapped,
+		Online:       true,
+		Bootstrapped: true,
+		WriteBack:    10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pfs.Shutdown)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	v1 := []byte(`{"count": 1, "payload": "` + strings.Repeat("a", 200) + `"}` + "\n")
+	v2 := []byte(`{"count": 2, "payload": "` + strings.Repeat("b", 400) + `"}` + "\n")
+
+	// Write v1 and wait for the slow first upload to start reading.
+	fh1, created, _, err := pfs.CreateAndOpenLocalFD(ctx, "state.json", os.O_RDWR|os.O_CREATE|os.O_TRUNC, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh1.Write(v1); err != nil {
+		_ = fh1.Close()
+		t.Fatal(err)
+	}
+	_ = fh1.Close()
+	pfs.OnWriterClosed(ctx, created.ItemID, int64(len(v1)), now)
+
+	select {
+	case <-wrapped.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first upload to start")
+	}
+
+	// Overwrite with O_TRUNC while the first upload is mid-stream.
+	fh2, _, err := pfs.OpenLocalFD(ctx, created.ItemID, os.O_RDWR|os.O_TRUNC)
+	if err != nil {
+		close(wrapped.release)
+		t.Fatal(err)
+	}
+	if _, err := fh2.Write(v2); err != nil {
+		_ = fh2.Close()
+		close(wrapped.release)
+		t.Fatal(err)
+	}
+	_ = fh2.Close()
+	pfs.OnWriterClosed(ctx, created.ItemID, int64(len(v2)), now.Add(time.Second))
+	close(wrapped.release)
+
+	if err := pfs.FlushPendingMutations(ctx); err != nil {
+		t.Fatalf("FlushPendingMutations: %v", err)
+	}
+
+	// Verify the final remote object equals complete v2 and no conflicts exist.
+	gotRemote, ok := remote.ReadSeededFile("state.json")
+	if !ok || !bytes.Equal(gotRemote, v2) {
+		t.Fatalf("remote content mismatch: ok=%v len=%d want=%d", ok, len(gotRemote), len(v2))
+	}
+	conflicts, err := store.ListConflicts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conflicts) != 0 {
+		t.Fatalf("expected 0 conflicts, got %+v", conflicts)
+	}
+	// Verify the interrupted first upload errored out instead of committing a truncated prefix.
+	wrapped.mu.Lock()
+	errs := append([]error(nil), wrapped.putErrs...)
+	wrapped.mu.Unlock()
+	if len(errs) == 0 {
+		t.Fatal("expected first interrupted upload to abort with error")
+	}
+	// Verify local blob also matches complete v2.
+	cur, err := store.GetByPath(ctx, "state.json")
+	if err != nil {
+		t.Fatalf("GetByPath(state.json): %v", err)
+	}
+	rf, err := cache.OpenRead(ctx, cur.ItemID, "")
+	if err != nil {
+		t.Fatalf("OpenRead local: %v", err)
+	}
+	gotLocal, _ := io.ReadAll(rf)
+	_ = rf.Close()
+	if !bytes.Equal(gotLocal, v2) {
+		t.Fatalf("local content mismatch: got %q, want %q", gotLocal, v2)
+	}
+}

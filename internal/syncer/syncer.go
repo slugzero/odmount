@@ -1961,6 +1961,11 @@ func (s *Syncer) reconcileDirtyFileWithRemote(
 	if existing.SyncState != metadb.SyncDirtyNew && existing.RemoteHash != "" && remoteQXH == existing.RemoteHash {
 		return true, "", "", nil, nil
 	}
+	// Skip delayed /delta echoes of content recently uploaded by this daemon so rapid
+	// sequential O_TRUNC overwrites never fork self-conflicts against our own prior upload.
+	if remoteQXH != "" && s.pfs.IsRecentSelfUploadHash(existing.ItemID, mountRelPath, remoteQXH) {
+		return true, "", "", nil, nil
+	}
 
 	// 3. True edit/edit or create/create conflict: hold writeback, cancel any in-flight
 	// upload, and wait for it to exit so no worker can overwrite the remote edit while

@@ -90,6 +90,7 @@ const (
 	cancelReasonDeletedOrMoved
 	cancelReasonOffline
 	cancelReasonStalled
+	cancelReasonLocalWrite
 )
 
 type uploadTracker struct {
@@ -216,9 +217,10 @@ type Fs struct {
 	flights     map[string]*sync.Mutex
 	moveCycleMu sync.Mutex
 
-	uploadMu       sync.RWMutex
-	activeUploads  map[string]*uploadTracker // key: itemID
-	uploadDoneCond *sync.Cond
+	uploadMu          sync.RWMutex
+	activeUploads     map[string]*uploadTracker       // key: itemID
+	recentSelfUploads map[string]map[string]time.Time // key: itemID or lower path -> qxh -> recordedAt
+	uploadDoneCond    *sync.Cond
 
 	downloadMu      sync.RWMutex
 	nextDownloadID  atomic.Uint64
@@ -396,6 +398,7 @@ func New(ctx context.Context, cfg Config) (*Fs, error) {
 		flights:                   make(map[string]*sync.Mutex),
 		rebindAliases:             make(map[string]string),
 		activeUploads:             make(map[string]*uploadTracker),
+		recentSelfUploads:         make(map[string]map[string]time.Time),
 		activeDownloads:           make(map[uint64]*downloadTracker),
 		structWakeCh:              make(chan struct{}, 1),
 		fileWakeCh:                make(chan struct{}, workers),
@@ -1923,6 +1926,7 @@ func (p *Fs) openLocalFDWithEntry(ctx context.Context, entry *metadb.Entry, blob
 			if IsLocalEntry(*entry) {
 				_ = p.store.DeleteRemoteTrash(ctx, entry.ItemID)
 			}
+			p.CancelUploadForLocalWrite(entry.ItemID)
 			_, rec, bErr := p.cache.EnsureWritableBlob(ctx, entry.ItemID, true)
 			if bErr != nil {
 				return nil, nil, bErr
@@ -2153,6 +2157,7 @@ func (p *Fs) TruncateEntry(ctx context.Context, itemID string, size int64) error
 		if entry.IsDir {
 			return fs.ErrorIsDir
 		}
+		p.CancelUploadForLocalWrite(entry.ItemID)
 		_, rec, err := p.cache.EnsureWritableBlob(ctx, entry.ItemID, true)
 		if err != nil {
 			return err
@@ -2922,12 +2927,15 @@ func (p *Fs) itemFlightLock(itemID string) *sync.Mutex {
 }
 
 type uploadProgressReader struct {
-	ctx        context.Context
-	r          io.Reader
-	tracker    *uploadTracker
-	logger     *slog.Logger
-	onProgress func()
-	lastReport time.Time
+	ctx          context.Context
+	r            io.Reader
+	tracker      *uploadTracker
+	logger       *slog.Logger
+	onProgress   func()
+	lastReport   time.Time
+	expectedSize int64
+	totalRead    int64
+	isModified   func() bool
 }
 
 func (u *uploadProgressReader) Read(buf []byte) (int, error) {
@@ -2936,8 +2944,17 @@ func (u *uploadProgressReader) Read(buf []byte) (int, error) {
 			return 0, err
 		}
 	}
+	if u.isModified != nil && u.isModified() {
+		u.tracker.abort(cancelReasonLocalWrite)
+		return 0, errUploadModifiedLocally
+	}
 	n, err := u.r.Read(buf)
+	if u.isModified != nil && u.isModified() {
+		u.tracker.abort(cancelReasonLocalWrite)
+		return 0, errUploadModifiedLocally
+	}
 	if n > 0 {
+		u.totalRead += int64(n)
 		u.tracker.markActivity()
 		cur := u.tracker.uploadedBytes.Add(int64(n))
 		tot := u.tracker.totalBytes.Load()
@@ -2959,6 +2976,10 @@ func (u *uploadProgressReader) Read(buf []byte) (int, error) {
 				u.onProgress()
 			}
 		}
+	}
+	if err == io.EOF && u.expectedSize > 0 && u.totalRead < u.expectedSize {
+		u.tracker.abort(cancelReasonLocalWrite)
+		return 0, errUploadModifiedLocally
 	}
 	return n, err
 }

@@ -2624,3 +2624,136 @@ func TestDeltaSkipsTombstonedRemoteItemNoFalseConflict(t *testing.T) {
 		}
 	}
 }
+
+func TestDeltaSkipsRecentSelfUploadHashNoSelfConflict(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	store, err := metadb.OpenSQLite(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cache, err := blobcache.NewManager(filepath.Join(tmp, "cache"), store, 10*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remote := mockremote.New("od-self-echo", true)
+	pfs, err := pinfs.New(ctx, pinfs.Config{
+		Name:         "od-self-echo",
+		Store:        store,
+		Cache:        cache,
+		Upstream:     remote,
+		Online:       true,
+		Bootstrapped: true,
+		WriteBack:    10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pfs.Shutdown)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	v1 := []byte(`{"count": 1}` + "\n")
+	v2 := []byte(`{"count": 2, "extra": "newer"}` + "\n")
+	v1Hash, _, _ := blobcache.ComputeQuickXorHash(bytes.NewReader(v1))
+
+	// Create and upload v1 so v1's hash is recorded as a recent self-upload.
+	fh1, created, _, err := pfs.CreateAndOpenLocalFD(ctx, "scan_ignore.json", 0o2|0o100|0o1000, now) // O_RDWR|O_CREATE|O_TRUNC
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh1.Write(v1); err != nil {
+		_ = fh1.Close()
+		t.Fatal(err)
+	}
+	_ = fh1.Close()
+	pfs.OnWriterClosed(ctx, created.ItemID, int64(len(v1)), now)
+	if err := pfs.FlushPendingMutations(ctx); err != nil {
+		t.Fatalf("FlushPendingMutations v1: %v", err)
+	}
+
+	// Overwrite locally with v2 (now dirty locally) while simulating a delayed /delta echo of v1.
+	entryAfterV1, err := store.GetByPath(ctx, "scan_ignore.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh2, _, err := pfs.OpenLocalFD(ctx, entryAfterV1.ItemID, 0o2|0o1000) // O_RDWR|O_TRUNC
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh2.Write(v2); err != nil {
+		_ = fh2.Close()
+		t.Fatal(err)
+	}
+	_ = fh2.Close()
+	// Intentionally set a different RemoteHash (simulating an older base revision) so only
+	// IsRecentSelfUploadHash protects against the self-conflict echo.
+	if err := store.UpsertEntries(ctx, []metadb.Entry{
+		{
+			ItemID:     entryAfterV1.ItemID,
+			ParentID:   entryAfterV1.ParentID,
+			Path:       entryAfterV1.Path,
+			RemotePath: entryAfterV1.RemotePath,
+			Name:       entryAfterV1.Name,
+			Size:       int64(len(v2)),
+			ModTime:    now.Add(time.Second),
+			SyncState:  metadb.SyncDirtyContent,
+			RemoteHash: "0000000000000000000000000000000000000001",
+			RemoteSize: 5,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetDeltaToken(ctx, "https://graph.local/delta?token=before-echo"); err != nil {
+		t.Fatal(err)
+	}
+
+	sy := New(Config{
+		PinFS: pfs,
+		Connector: &staticConnector{conn: &RemoteConnection{
+			Upstream: remote,
+			Delta: &scriptedDeltaFetcher{
+				fn: func(_ string) (*api.DeltaResponse, error) {
+					return &api.DeltaResponse{
+						DeltaLink: "https://graph.local/delta?token=after-echo",
+						Value: []api.Item{
+							{ID: "root-id", Name: "root", Folder: &api.FolderFacet{}, LastModifiedDateTime: api.Timestamp(now)},
+							{
+								ID:                   entryAfterV1.ItemID,
+								Name:                 "scan_ignore.json",
+								Size:                 int64(len(v1)),
+								File:                 &api.FileFacet{Hashes: api.HashesType{QuickXorHash: v1Hash}},
+								LastModifiedDateTime: api.Timestamp(now),
+								ParentReference:      &api.ItemReference{ID: "root-id", Path: "/drives/drv/root:"},
+							},
+						},
+					}, nil
+				},
+			},
+		}},
+	})
+	if err := sy.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+
+	conflicts, err := store.ListConflicts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conflicts) != 0 {
+		t.Fatalf("expected 0 self-conflicts, got %+v", conflicts)
+	}
+	// Verify local dirty v2 was preserved and intact.
+	rf, err := cache.OpenRead(ctx, entryAfterV1.ItemID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotLocal, _ := io.ReadAll(rf)
+	_ = rf.Close()
+	if !bytes.Equal(gotLocal, v2) {
+		t.Fatalf("expected local v2 preserved, got %q", gotLocal)
+	}
+}

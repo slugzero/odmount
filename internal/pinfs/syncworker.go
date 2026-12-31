@@ -46,6 +46,7 @@ const (
 
 var (
 	errUploadStalled            = errors.New("pinfs: upload stream stalled (no progress)")
+	errUploadModifiedLocally    = errors.New("pinfs: file modified locally during upload")
 	errWaitingForTombstonePurge = errors.New("pinfs: waiting for older tombstone purge on directory path")
 	errWaitingForPendingMove    = errors.New("pinfs: waiting for pending remote move off target path")
 )
@@ -381,6 +382,99 @@ func (p *Fs) CancelUploadsUnder(itemID string, relPathPrefix string) {
 		}
 	}
 	p.uploadMu.Unlock()
+}
+
+// CancelUploadForLocalWrite aborts an active upload for itemID so a concurrent
+// local overwrite/O_TRUNC cannot stream a torn or truncated prefix to OneDrive.
+func (p *Fs) CancelUploadForLocalWrite(itemID string) {
+	if itemID == "" {
+		return
+	}
+	resolved := p.ResolveItemID(itemID)
+	p.uploadMu.Lock()
+	if tr, ok := p.activeUploads[itemID]; ok {
+		tr.abort(cancelReasonLocalWrite)
+	}
+	if resolved != itemID {
+		if tr, ok := p.activeUploads[resolved]; ok {
+			tr.abort(cancelReasonLocalWrite)
+		}
+	}
+	p.uploadMu.Unlock()
+}
+
+const (
+	selfUploadHashTTL   = 10 * time.Minute
+	maxSelfUploadHashes = 16
+)
+
+func (p *Fs) recordSelfUploadHash(itemID, relPath, qxh string) {
+	if qxh == "" {
+		return
+	}
+	now := time.Now()
+	cutoff := now.Add(-selfUploadHashTTL)
+	addKey := func(k string) {
+		if k == "" {
+			return
+		}
+		m := p.recentSelfUploads[k]
+		if m == nil {
+			m = make(map[string]time.Time)
+			p.recentSelfUploads[k] = m
+		}
+		for h, ts := range m {
+			if ts.Before(cutoff) {
+				delete(m, h)
+			}
+		}
+		m[qxh] = now
+		for len(m) > maxSelfUploadHashes {
+			var oldestH string
+			var oldestTS time.Time
+			for h, ts := range m {
+				if oldestH == "" || ts.Before(oldestTS) {
+					oldestH = h
+					oldestTS = ts
+				}
+			}
+			delete(m, oldestH)
+		}
+	}
+
+	p.uploadMu.Lock()
+	if p.recentSelfUploads == nil {
+		p.recentSelfUploads = make(map[string]map[string]time.Time)
+	}
+	addKey(itemID)
+	if relPath != "" {
+		addKey("p:" + strings.ToLower(metadb.NormalizePath(relPath)))
+	}
+	p.uploadMu.Unlock()
+}
+
+// IsRecentSelfUploadHash reports whether qxh matches content recently uploaded
+// by this daemon for itemID or relPath so rapid sequential overwrites do not
+// trigger false self-conflicts against delayed /delta echoes or pre-upload checks.
+func (p *Fs) IsRecentSelfUploadHash(itemID, relPath, qxh string) bool {
+	if qxh == "" {
+		return false
+	}
+	cutoff := time.Now().Add(-selfUploadHashTTL)
+	p.uploadMu.RLock()
+	defer p.uploadMu.RUnlock()
+	if itemID != "" {
+		if ts, ok := p.recentSelfUploads[itemID][qxh]; ok && !ts.Before(cutoff) {
+			return true
+		}
+	}
+	if relPath != "" {
+		pk := "p:" + strings.ToLower(metadb.NormalizePath(relPath))
+		if ts, ok := p.recentSelfUploads[pk][qxh]; ok && !ts.Before(cutoff) {
+			return true
+		}
+	}
+	return false
 }
 
 // WaitForUploadExit waits until any currently active upload for itemID finishes
@@ -1398,6 +1492,9 @@ func (p *Fs) processClaimedFile(workerID int, claimed metadb.Entry) {
 		p.scheduleQuotaCheck()
 	case reason == cancelReasonDeletedOrMoved:
 		p.clearDirtySchedule(fresh.ItemID)
+	case reason == cancelReasonLocalWrite || errors.Is(upErr, errUploadModifiedLocally):
+		p.clearRetryOnly(fresh.ItemID)
+		p.scheduleDirtyEntry(*fresh, p.getWriteBack())
 	case reason == cancelReasonOffline:
 		p.clearRetryOnly(fresh.ItemID)
 		requeue = fresh
@@ -1509,12 +1606,14 @@ func (p *Fs) streamFileToUpstream(
 	p.fireTransferUpdate()
 
 	progReader := &uploadProgressReader{
-		ctx:        uploadCtx,
-		r:          io.LimitReader(fh, blobRec.DiskSize),
-		tracker:    tracker,
-		logger:     p.logger,
-		onProgress: p.fireTransferUpdate,
-		lastReport: startedAt,
+		ctx:          uploadCtx,
+		r:            io.LimitReader(fh, blobRec.DiskSize),
+		tracker:      tracker,
+		logger:       p.logger,
+		onProgress:   p.fireTransferUpdate,
+		lastReport:   startedAt,
+		expectedSize: blobRec.DiskSize,
+		isModified:   func() bool { return p.cache.WasModifiedSince(blobRec.BlobKey, startWriteEpoch) },
 	}
 	info := &staticUploadInfo{
 		remote:  fresh.EffectiveRemotePath(),
@@ -1532,7 +1631,8 @@ func (p *Fs) streamFileToUpstream(
 		if existingRemote, nErr := upstream.NewObject(uploadCtx, fresh.EffectiveRemotePath()); nErr == nil && existingRemote != nil {
 			rHashRaw, _ := existingRemote.Hash(uploadCtx, onedrive.QuickXorHashType)
 			if rHash, normErr := blobcache.NormalizeQuickXorHash(rHashRaw); normErr == nil && rHash != "" &&
-				rHash != fresh.RemoteHash && rHash != blobRec.QuickXorHash {
+				rHash != fresh.RemoteHash && rHash != blobRec.QuickXorHash &&
+				!p.IsRecentSelfUploadHash(fresh.ItemID, fresh.Path, rHash) {
 				now := time.Now().UTC()
 				conflictPath := nextConflictPath(storeCtx, p.store, fresh.Path, now)
 				conflictInfo := &staticUploadInfo{
@@ -1581,17 +1681,21 @@ func (p *Fs) streamFileToUpstream(
 		}
 	}
 
+	p.recordSelfUploadHash(fresh.ItemID, fresh.Path, blobRec.QuickXorHash)
 	ro, upErr := upstream.Put(uploadCtx, progReader, info)
 	if upErr != nil {
 		reason := uploadCancelReason(tracker.cancelReason.Load())
-		switch reason {
-		case cancelReasonDeletedOrMoved:
+		switch {
+		case reason == cancelReasonDeletedOrMoved:
 			p.logger.Debug("upload cancelled due to local deletion or move", "worker", workerID, "path", fresh.Path)
 			return nil
-		case cancelReasonOffline:
+		case reason == cancelReasonLocalWrite || errors.Is(upErr, errUploadModifiedLocally):
+			p.logger.Debug("upload cancelled due to concurrent local write", "worker", workerID, "path", fresh.Path)
+			return errUploadModifiedLocally
+		case reason == cancelReasonOffline:
 			p.logger.Info("upload paused due to offline transition; will resume on reconnect", "worker", workerID, "size_bytes", blobRec.DiskSize)
 			return upErr
-		case cancelReasonStalled:
+		case reason == cancelReasonStalled:
 			return fmt.Errorf("%w: %w", errUploadStalled, upErr)
 		default:
 			if !p.IsOnline() {
@@ -1656,6 +1760,17 @@ func (p *Fs) streamFileToUpstream(
 	stillDirty := p.cache.WasModifiedSince(blobRec.BlobKey, startWriteEpoch)
 	movedDuringUpload := latest.Path != fresh.Path
 
+	uploadedHash := remoteMeta.QuickXorHash
+	if uploadedHash == "" {
+		uploadedHash = blobRec.QuickXorHash
+	}
+	uploadedSize := remoteMeta.Size
+	if uploadedSize <= 0 {
+		uploadedSize = blobRec.DiskSize
+	}
+	p.recordSelfUploadHash(newItemID, latest.Path, uploadedHash)
+	p.recordSelfUploadHash(fresh.ItemID, fresh.Path, uploadedHash)
+
 	committed := metadb.Entry{
 		ItemID:       newItemID,
 		ParentID:     latest.ParentID,
@@ -1668,8 +1783,8 @@ func (p *Fs) streamFileToUpstream(
 		QuickXorHash: blobRec.QuickXorHash,
 		ETag:         remoteMeta.ETag,
 		SyncState:    metadb.SyncClean,
-		RemoteHash:   blobRec.QuickXorHash,
-		RemoteSize:   blobRec.DiskSize,
+		RemoteHash:   uploadedHash,
+		RemoteSize:   uploadedSize,
 		OrigPath:     "",
 		Generation:   latest.Generation,
 	}
