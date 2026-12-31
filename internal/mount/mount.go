@@ -856,7 +856,7 @@ func (n *odNode) liveSizeAndModTime(fallbackSize int64, fallbackMod time.Time) (
 	return fallbackSize, fallbackMod
 }
 
-func (n *odNode) noteLocalWrite(endOffset int64) {
+func (n *odNode) noteLocalWrite(endOffset int64) uint64 {
 	nowNs := time.Now().UTC().UnixNano()
 	n.mu.Lock()
 	if endOffset > n.size {
@@ -864,20 +864,24 @@ func (n *odNode) noteLocalWrite(endOffset int64) {
 	}
 	n.eventSeq++
 	n.lastWriteSeq = n.eventSeq
+	seq := n.lastWriteSeq
 	n.lastWriteTimeNs = nowNs
 	n.modTimeNs = nowNs
 	n.mu.Unlock()
+	return seq
 }
 
-func (n *odNode) noteLocalTruncate(newSize int64) {
+func (n *odNode) noteLocalTruncate(newSize int64) uint64 {
 	nowNs := time.Now().UTC().UnixNano()
 	n.mu.Lock()
 	n.size = newSize
 	n.eventSeq++
 	n.lastWriteSeq = n.eventSeq
+	seq := n.lastWriteSeq
 	n.lastWriteTimeNs = nowNs
 	n.modTimeNs = nowNs
 	n.mu.Unlock()
+	return seq
 }
 
 func (n *odNode) noteExplicitMTime(mtime time.Time) {
@@ -895,7 +899,7 @@ func (n *odNode) addOpenWriter() {
 	n.mu.Unlock()
 }
 
-func (n *odNode) onWriterFlushed(ctx context.Context, currentSize int64) {
+func (n *odNode) onWriterFlushed(ctx context.Context, currentSize int64, handleWriteSeq uint64) {
 	if currentSize < 0 {
 		return
 	}
@@ -903,6 +907,10 @@ func (n *odNode) onWriterFlushed(ctx context.Context, currentSize int64) {
 	defer n.persistMu.Unlock()
 
 	n.mu.Lock()
+	if handleWriteSeq < n.lastWriteSeq {
+		n.mu.Unlock()
+		return
+	}
 	n.size = currentSize
 	itemID := n.itemID
 	n.mu.Unlock()
@@ -910,17 +918,18 @@ func (n *odNode) onWriterFlushed(ctx context.Context, currentSize int64) {
 	n.root.pfs.FlushOpenWriterSize(ctx, itemID, currentSize)
 }
 
-func (n *odNode) onWriterReleased(finalSize int64, handleDidWrite bool) {
+func (n *odNode) onWriterReleased(finalSize int64, handleDidWrite bool, handleWriteSeq uint64) {
 	n.persistMu.Lock()
 	defer n.persistMu.Unlock()
 
 	n.mu.Lock()
-	if finalSize >= 0 {
+	isLatestWrite := handleDidWrite && handleWriteSeq == n.lastWriteSeq
+	if finalSize >= 0 && isLatestWrite {
 		n.size = finalSize
 	}
 	// Only apply the write timestamp if bytes were actually written/truncated on this
-	// handle AND no explicit utimensat/futimens ran after the last write!
-	applyWriteMod := handleDidWrite && n.lastWriteSeq > n.explicitMtimeSeq && n.lastWriteTimeNs > 0
+	// handle, no newer write/truncate superseded it, AND no explicit utimensat/futimens ran after it!
+	applyWriteMod := isLatestWrite && n.lastWriteSeq > n.explicitMtimeSeq && n.lastWriteTimeNs > 0
 	var writeModTime time.Time
 	if applyWriteMod {
 		n.modTimeNs = n.lastWriteTimeNs
@@ -1702,7 +1711,7 @@ func (n *odNode) open(ctx context.Context, flags uint32) (fusefs.FileHandle, uin
 	fh := newLocalBlobHandle(n, cacheH, fresh.ItemID, fresh.Path)
 	if (flags & syscall.O_TRUNC) != 0 {
 		fh.didWrite.Store(true)
-		n.noteLocalTruncate(0)
+		fh.lastWriteSeq.Store(n.noteLocalTruncate(0))
 	}
 	openFlags := uint32(0)
 	if !displaced {
@@ -2126,14 +2135,15 @@ func (n *odNode) readlink(ctx context.Context) ([]byte, syscall.Errno) {
 // and delegates Read (splice), Write (pwrite), flock/OFD fcntl locks, fsync,
 // fallocate, and lseek directly to the host filesystem descriptor.
 type localBlobHandle struct {
-	node       *odNode
-	cacheH     *blobcache.ReadHandle
-	openItemID string
-	openPath   string
-	fdMu       sync.Mutex
-	lb         atomic.Pointer[fusefs.LoopbackFile]
-	writable   bool
-	didWrite   atomic.Bool
+	node         *odNode
+	cacheH       *blobcache.ReadHandle
+	openItemID   string
+	openPath     string
+	fdMu         sync.Mutex
+	lb           atomic.Pointer[fusefs.LoopbackFile]
+	writable     bool
+	didWrite     atomic.Bool
+	lastWriteSeq atomic.Uint64
 }
 
 var (
@@ -2264,7 +2274,7 @@ func (h *localBlobHandle) write(ctx context.Context, data []byte, off int64) (ui
 	n, errno := lb.Write(ctx, data, off)
 	if n > 0 {
 		h.didWrite.Store(true)
-		h.node.noteLocalWrite(off + int64(n))
+		h.lastWriteSeq.Store(h.node.noteLocalWrite(off + int64(n)))
 	}
 	return n, errno
 }
@@ -2294,7 +2304,7 @@ func (h *localBlobHandle) flush(ctx context.Context) syscall.Errno {
 	errno := lb.Flush(reqCtx)
 	if h.didWrite.Load() && h.cacheH.File != nil {
 		if st, err := h.cacheH.File.Stat(); err == nil {
-			h.node.onWriterFlushed(reqCtx, st.Size())
+			h.node.onWriterFlushed(reqCtx, st.Size(), h.lastWriteSeq.Load())
 		}
 	}
 	return errno
@@ -2419,7 +2429,7 @@ func (h *localBlobHandle) allocate(ctx context.Context, off uint64, sz uint64, m
 	errno := lb.Allocate(ctx, off, sz, mode)
 	if errno == 0 {
 		h.didWrite.Store(true)
-		h.node.noteLocalWrite(int64(off + sz))
+		h.lastWriteSeq.Store(h.node.noteLocalWrite(int64(off + sz)))
 	}
 	return errno
 }
@@ -2489,7 +2499,7 @@ func (h *localBlobHandle) setattr(ctx context.Context, in *fuse.SetAttrIn, out *
 				return toErrno(err)
 			}
 			h.didWrite.Store(true)
-			h.node.noteLocalTruncate(int64(sz))
+			h.lastWriteSeq.Store(h.node.noteLocalTruncate(int64(sz)))
 			h.node.root.pfs.FlushOpenWriterSize(reqCtx, h.node.getItemID(), int64(sz))
 		}
 		if mtime, ok := in.GetMTime(); ok {
@@ -2557,7 +2567,7 @@ func (h *localBlobHandle) release(ctx context.Context) syscall.Errno {
 		cacheH.ReleaseTracking()
 	}
 	if h.writable {
-		h.node.onWriterReleased(finalSize, h.didWrite.Load())
+		h.node.onWriterReleased(finalSize, h.didWrite.Load(), h.lastWriteSeq.Load())
 	}
 	return errno
 }

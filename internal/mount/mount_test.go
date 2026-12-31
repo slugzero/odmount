@@ -2746,3 +2746,90 @@ func TestMknodSpecialFilesAndKindFlipIno(t *testing.T) {
 		t.Fatalf("Unlink pipe.fifo failed: %v", errno)
 	}
 }
+
+func TestDelayedWriterReleaseDoesNotClobberNewerWriteSize(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	store, err := metadb.OpenSQLite(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cache, err := blobcache.NewManager(filepath.Join(tmp, "cache"), store, 50*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remote := mockremote.New("od-delayed-release", true)
+	pfs, err := pinfs.New(ctx, pinfs.Config{
+		Name:         "od-delayed-release",
+		Store:        store,
+		Cache:        cache,
+		Upstream:     remote,
+		Online:       false,
+		Bootstrapped: true,
+		WriteBack:    10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pfs.Shutdown)
+
+	rootState := newFSRoot(ctx, pfs)
+	created, err := pfs.CreateFileLocal(ctx, "rapid.json", true, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileNode := rootState.newNode(created.ItemID, created.Path, false, false, 0, created.ModTime)
+
+	// Writer 1: O_TRUNC, write 1086 bytes, Flush (Release delayed!).
+	fh1Raw, _, errno := fileNode.Open(ctx, uint32(syscall.O_RDWR|syscall.O_TRUNC))
+	if errno != 0 {
+		t.Fatalf("Open fh1: %v", errno)
+	}
+	fh1 := fh1Raw.(*localBlobHandle)
+	if _, errno := fh1.Write(ctx, bytes.Repeat([]byte("a"), 1086), 0); errno != 0 {
+		t.Fatalf("Write fh1: %v", errno)
+	}
+	if errno := fh1.Flush(ctx); errno != 0 {
+		t.Fatalf("Flush fh1: %v", errno)
+	}
+
+	// Writer 2: O_TRUNC, write 3500 bytes, Flush, Release BEFORE fh1.Release runs!
+	fh2Raw, _, errno := fileNode.Open(ctx, uint32(syscall.O_RDWR|syscall.O_TRUNC))
+	if errno != 0 {
+		t.Fatalf("Open fh2: %v", errno)
+	}
+	fh2 := fh2Raw.(*localBlobHandle)
+	if _, errno := fh2.Write(ctx, bytes.Repeat([]byte("b"), 3500), 0); errno != 0 {
+		t.Fatalf("Write fh2: %v", errno)
+	}
+	if errno := fh2.Flush(ctx); errno != 0 {
+		t.Fatalf("Flush fh2: %v", errno)
+	}
+	if errno := fh2.Release(ctx); errno != 0 {
+		t.Fatalf("Release fh2: %v", errno)
+	}
+
+	// Delayed async Release from writer 1 arrives AFTER writer 2 completed.
+	if errno := fh1.Release(ctx); errno != 0 {
+		t.Fatalf("delayed Release fh1: %v", errno)
+	}
+
+	var attr fuse.AttrOut
+	if errno := fileNode.Getattr(ctx, nil, &attr); errno != 0 {
+		t.Fatalf("Getattr after delayed Release: %v", errno)
+	}
+	if attr.Size != 3500 {
+		t.Fatalf("delayed Release clobbered node size: got %d, want 3500", attr.Size)
+	}
+	dbEntry, err := pfs.Store().GetByPath(ctx, "rapid.json")
+	if err != nil {
+		t.Fatalf("GetByPath(rapid.json): %v", err)
+	}
+	if dbEntry.Size != 3500 {
+		t.Fatalf("delayed Release clobbered DB size: got %d, want 3500", dbEntry.Size)
+	}
+}
