@@ -19,6 +19,7 @@ BIN_DIR="$DEFAULT_BIN_DIR"
 ASSUME_YES=0
 SKIP_SETUP=0
 NO_SYSTEMD=0
+HEADLESS=0
 
 STAGING_DIR=""
 cleanup() {
@@ -38,6 +39,7 @@ Options:
   --bin-dir DIR     Install binaries into DIR (default: ${DEFAULT_BIN_DIR})
   -y, --yes         Non-interactive mode (accept defaults for all prompts)
   --skip-setup      Skip interactive OneDrive OAuth setup
+  --headless        Use headless OAuth setup (paste redirect URL from another device)
   --no-systemd      Skip writing and enabling the systemd --user service
   -h, --help        Show this help message
 EOF
@@ -73,6 +75,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-setup)
             SKIP_SETUP=1
+            shift
+            ;;
+        --headless)
+            HEADLESS=1
             shift
             ;;
         --no-systemd)
@@ -293,21 +299,36 @@ if [[ -f "$RCLONE_CONF" ]] && grep -qFx "[${REMOTE_NAME}]" "$RCLONE_CONF"; then
     has_remote=1
 fi
 
+is_headless() {
+    [[ "$HEADLESS" -eq 1 ]] || [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]
+}
+
 if [[ "$SKIP_SETUP" -eq 0 ]]; then
+    SETUP_EXTRA_ARGS=()
+    if is_headless; then
+        SETUP_EXTRA_ARGS+=("--headless")
+        if [[ "$HEADLESS" -eq 0 ]]; then
+            echo "No graphical display detected (DISPLAY/WAYLAND_DISPLAY unset); using headless OAuth flow."
+        fi
+    fi
     if [[ "$has_remote" -eq 1 ]]; then
         echo "Found existing remote [${REMOTE_NAME}] in ${RCLONE_CONF}."
         if can_prompt && prompt_yn "Re-authenticate [${REMOTE_NAME}] now?" "n"; then
-            "${BIN_DIR}/odmntd" setup --reconnect "$REMOTE_NAME" </dev/tty
+            "${BIN_DIR}/odmntd" setup --reconnect "${SETUP_EXTRA_ARGS[@]}" "$REMOTE_NAME" </dev/tty
         fi
     else
         if can_prompt; then
             echo "No remote [${REMOTE_NAME}] found in ${RCLONE_CONF}."
             if prompt_yn "Run interactive OneDrive OAuth setup now?" "y"; then
-                "${BIN_DIR}/odmntd" setup "$REMOTE_NAME" </dev/tty
+                "${BIN_DIR}/odmntd" setup "${SETUP_EXTRA_ARGS[@]}" "$REMOTE_NAME" </dev/tty
             fi
         else
             echo "Skipping OneDrive OAuth setup (non-interactive). Run later with:"
-            echo "  ${BIN_DIR}/odmntd setup ${REMOTE_NAME}"
+            if is_headless; then
+                echo "  ${BIN_DIR}/odmntd setup --headless ${REMOTE_NAME}"
+            else
+                echo "  ${BIN_DIR}/odmntd setup ${REMOTE_NAME}"
+            fi
         fi
     fi
 fi

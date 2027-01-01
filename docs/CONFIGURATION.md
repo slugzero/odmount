@@ -16,6 +16,8 @@ ODmount reads the OAuth token of a remote of type `onedrive` in `rclone.conf`. R
 odmnt setup                  # creates [onedrive] (or: odmntd setup [flags] [remote-name])
 odmnt setup work             # creates [work]
 odmnt setup --reconnect      # refreshes OAuth token for [onedrive] and triggers sync if running
+odmnt setup --headless       # headless login: open printed URL on another device and paste redirect URL
+odmnt setup --reconnect --headless
 odmnt setup --force          # overwrites an existing remote with the same name
 odmnt setup --region de      # optional cloud region: global, us, de, cn
 ```
@@ -258,6 +260,7 @@ A recursion guard (`ODMNT_WEBOPEN_ACTIVE=1`) prevents infinite relaunch loops if
 ```bash
 # One-time OneDrive login
 odmnt setup
+odmnt setup --headless                 # Headless login (paste redirect URL from another device)
 
 # Everyday CLI commands
 odmnt setup --reconnect                # Re-authenticate an existing OneDrive remote

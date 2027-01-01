@@ -84,6 +84,7 @@ func runSetupSubcommand(args []string) error {
 	fset := flag.NewFlagSet("setup", flag.ContinueOnError)
 	reconnect := fset.Bool("reconnect", false, "Re-authenticate an existing OneDrive remote")
 	force := fset.Bool("force", false, "Overwrite an existing remote with the same name")
+	headless := fset.Bool("headless", false, "Authenticate on a headless machine without a local browser (paste redirect URL from another device)")
 	region := fset.String("region", "", "OneDrive cloud region: global, us, de, cn (default: global)")
 	fset.Usage = func() {
 		fmt.Fprintf(fset.Output(), `Usage:
@@ -125,6 +126,7 @@ Flags:
 		Region:     *region,
 		Reconnect:  *reconnect,
 		Force:      *force,
+		Headless:   *headless,
 	})
 	if err != nil {
 		return err
