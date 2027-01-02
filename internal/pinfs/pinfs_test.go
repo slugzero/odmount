@@ -3726,7 +3726,14 @@ type rebindOnPutFs struct {
 	fs.Fs
 	remoteID string
 	once     sync.Once
+	mu       sync.Mutex
 	afterPut func(ro fs.Object)
+}
+
+func (f *rebindOnPutFs) setAfterPut(fn func(ro fs.Object)) {
+	f.mu.Lock()
+	f.afterPut = fn
+	f.mu.Unlock()
 }
 
 func (f *rebindOnPutFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
@@ -3736,8 +3743,11 @@ func (f *rebindOnPutFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo
 	}
 	wrapped := &idOverrideObject{Object: ro, id: f.remoteID}
 	f.once.Do(func() {
-		if f.afterPut != nil {
-			f.afterPut(wrapped)
+		f.mu.Lock()
+		fn := f.afterPut
+		f.mu.Unlock()
+		if fn != nil {
+			fn(wrapped)
 		}
 	})
 	return wrapped, nil
@@ -3800,9 +3810,7 @@ func TestUploadSurvivesConcurrentDeltaRebindDuringPut(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = fh.Close()
-			pfs.OnWriterClosed(ctx, pendingID, int64(len(payload)), now)
-
-			wrapped.afterPut = func(_ fs.Object) {
+			wrapped.setAfterPut(func(_ fs.Object) {
 				// Simulate /delta seeing the just-uploaded file on OneDrive and rebinding
 				// pendingID -> remoteID (SyncClean) before Put() returns to handleFileUpload.
 				cur, gErr := store.GetByID(ctx, pendingID)
@@ -3823,7 +3831,9 @@ func TestUploadSurvivesConcurrentDeltaRebindDuringPut(t *testing.T) {
 				if tc.notifyRebind {
 					pfs.NotifyItemIDRebound(pendingID, remoteID)
 				}
-			}
+			})
+
+			pfs.OnWriterClosed(ctx, pendingID, int64(len(payload)), now)
 
 			if err := pfs.FlushPendingMutations(ctx); err != nil {
 				t.Fatalf("FlushPendingMutations: %v", err)
