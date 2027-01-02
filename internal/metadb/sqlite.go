@@ -4728,6 +4728,11 @@ func (s *SQLiteStore) CountPendingPinnedFiles(ctx context.Context) (int, error) 
 		}()
 
 		s.statsCacheMu.Lock()
+		if s.pendingPinValid && len(s.dirtyStatsBaseline) == 0 {
+			cnt = s.pendingPinCount
+			s.statsCacheMu.Unlock()
+			return
+		}
 		hasDirty := len(s.dirtyStatsBaseline) > 0
 		s.statsCacheMu.Unlock()
 		if hasDirty {
@@ -5043,6 +5048,11 @@ func (s *SQLiteStore) GetCacheStats(ctx context.Context) (CacheStats, error) {
 		}()
 
 		s.statsCacheMu.Lock()
+		if s.cacheStatsValid && len(s.dirtyStatsBaseline) == 0 {
+			st = s.cacheStatsVal
+			s.statsCacheMu.Unlock()
+			return
+		}
 		hasDirty := len(s.dirtyStatsBaseline) > 0
 		s.statsCacheMu.Unlock()
 		if hasDirty {
